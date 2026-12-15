@@ -1,13 +1,13 @@
 # attn11 1.18.1 has the modern block (RMSNorm, QK-norm, gated attention, SwiGLU, an untied head): the forward pieces rupantara would extract, and the descriptor fields 0.7.x should reserve for them
 
-**Status:** 🟡 **LEAVES LANDED in rupantara 0.6.2** (2026-12-15).
-- **Done:** RMSNorm, RoPE, SwiGLU and the gate are leaf kernels, bit-identical to attn11 1.18.1's
-  code. QK-norm and the untied head run on existing kernels.
-- **Placed, not done:** the descriptor fields are on the 0.7.x extensible-config item, which lists
-  them.
-- **Cross-repo:** attn11's re-fold and anukūlana's import.
+**Status:** 🟢 **RUPANTARA'S SIDE DONE** (2026-12-15).
+- **0.6.2:** the leaves.
+- **0.7.0:** the descriptor fields and the model entries.
+  - ADR 0005 is Accepted.
+  - The forward is bit-identical to attn11 1.18.1's `model_forward`.
+- **Open, cross-repo:** attn11's re-fold and parity test, and anukūlana's llama import.
 
-See *Resolution* at the end.
+See *Resolution* and *Resolution, continued* at the end.
 **Placement:** the descriptor fields belong to **0.7.x** ("An extensible config"). The leaves can land
 after 1.0, additively, as the backlog's "Architecture breadth" already plans.
 **Filed:** 2026-12-12, from attn11 (roadmap #2a, bite 2a.7). The same issue is filed in attn11 as
@@ -193,3 +193,38 @@ The decision is [ADR 0004](../../adr/0004-modern-block-leaves.md). Against *What
 **One accuracy note** from porting: the binary powering lets a rotated pair's squared length drift
 by about 4.3e-16 × m, relative. That is 1.7e-12 at m = 4000 and 5.7e-11 at m = 131071. It is
 attn11's construction, documented in `src/rope.cyr` and `docs/api.md`.
+
+## Resolution, continued (rupantara 0.7.0)
+
+1. **The descriptor: done** ([ADR 0005](../../adr/0005-extensible-config-descriptor.md),
+   Accepted).
+   - **The form:** an opt-in 24-slot form (`ru_cfg_slots()`, `ru_cfg_init_ext` and six setters)
+     behind a marker in slot 7. The 8-slot descriptor and anukūlana's 64-byte `cfg` are
+     untouched.
+   - **The fields,** every 0 the GPT-2 default:
+     - the norm kind and eps (as N, for 1/N);
+     - the position kind, the RoPE base, and a reserved scaling slot (llama 3.1);
+     - the MLP kind and the untied head;
+     - QK-norm: value 1 is Qwen3's and attn11's per-head form, value 2 is reserved for OLMo 2's;
+     - the gate;
+     - slots 17–23, reserved.
+   - **The biases question is decided: keep them.** RMSNorm's beta slots and the SwiGLU biases
+     stay, zeros for llama, as in attn11.
+   - **The new parameters are appended as attn11 appends them,** with one difference: **RoPE
+     drops `pos_emb`**, which attn11 keeps allocated and unread. That table is T·C parameters,
+     268M for Llama 3.2 1B at its full context.
+2. **The entries: done.** `ru_model_fwd(_s)`, `ru_model_fwd_n(_s)`, `ru_model_fwd_row(_s)` and
+   `ru_block_fwd` run any mix of the pieces.
+   - The scratch and KV cache are unchanged.
+   - The single-row decode is bit-identical to the batch forward.
+   - `ru_attn_fwd` still rejects `pos_kind = 1`, because the standalone entry has no base
+     argument.
+3. **Parity: rupantara's side done.** `tests/tcyr/arch.tcyr` and fuzz P10 hold the forward to
+   `_a11_model_fwd_m`, bit for bit, in 8 fixed and 20,000 random configurations.
+   - That oracle is attn11 1.18.1's `model_forward` composed from attn11's own pieces in attn11's
+     own layout. The weights are repacked around `pos_emb` under RoPE.
+   - The forward also matches an independent naive forward within 1e-9.
+   - **attn11's step:** add modern configs to `test_rupantara_parity`, with the same repack.
+4. **anukūlana's llama import:** unblocked on rupantara's side. Its importer allocates
+   `ru_cfg_slots()` i64, permutes Hugging Face Wq/Wk rows for interleaved RoPE, and writes zeros
+   into the bias slots.

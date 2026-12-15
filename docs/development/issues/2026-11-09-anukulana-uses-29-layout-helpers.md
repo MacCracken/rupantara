@@ -68,3 +68,19 @@ anukulana's roadmap tracks its side under 1.7.x ("onto rupantara 0.7 → 1.0").
 
    `layout.tcyr` also checks that `ru_cfg_init` writes slots 0–7 in order and nothing past byte 64,
    and `docs/api.md` documents both.
+
+## Resolution, continued (rupantara 0.7.0)
+
+**The 0.7.x decision is made** ([ADR 0006](../../adr/0006-public-layout-names.md), Accepted):
+public names, with the underscore names kept as aliases through 1.x.
+
+- **Every helper has a public `ru_` name:** `ru_cfg_*`, `ru_o_*`, `ru_blk_base`, `ru_blk_size` and
+  `ru_p_*`.
+- **The 35 underscore names of 0.6 are one-line aliases,** this list's 29 among them. Each returns
+  what it did, and `tests/tcyr/layout.tcyr` holds each pair equal.
+- **anukūlana moves to the public names** in the release that adopts 0.7.x. That is cross-repo.
+- **The extended descriptor (ADR 0005) keeps this file's constraints:**
+  - slots 0–7 unchanged;
+  - a 64-byte `cfg` never read past;
+  - an additive, opt-in 24-slot form behind a marker in slot 7, sized by `ru_cfg_slots()`;
+  - every value f64-exact.

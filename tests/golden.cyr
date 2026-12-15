@@ -13,7 +13,8 @@
 # so a tanh change anywhere on its range shows) and ru_gelu_fwd_t's tanh output, the
 # MLP, linear_fwd and linear_fwd_gpu; since 0.6.2 the modern-block leaves (RMSNorm at two
 # eps, RoPE at two bases and far positions, SwiGLU with and without biases, the attention
-# gate) and a sigmoid sweep, appended after the 0.6.1 cases so those lines never move.
+# gate) and a sigmoid sweep, and since 0.7.x the model forward and decode under
+# extended descriptors, each appended after the earlier cases so those lines never move.
 # Inputs come from fill_det (tests/common.cyr), never a PRNG.
 #
 # Included after src/lib.cyr and tests/common.cyr. Not a suite.
@@ -334,6 +335,43 @@ fn _gd_sigmoid(name): i64 {
     return 0;
 }
 
+# The model forward and decode under an extended descriptor (0.7.x), with attn11's flag
+# bits mb (1 RMSNorm, 2 QK-norm, 4 the gate, 8 SwiGLU, 16 the untied head), pk (1 RoPE)
+# and the eps / base slots (0 for the defaults): as _gd_model dumps a plain one.
+fn _gd_model_x(V, C, T, nh, nkv, NL, F, bias, mb, pk, einv, base, name): i64 {
+    _gd_line(64, name);
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, bias);
+    ru_cfg_set_norm(cfg, mb & 1, einv);
+    ru_cfg_set_pos(cfg, pk, base, 0);
+    ru_cfg_set_mlp(cfg, (mb >> 3) & 1);
+    ru_cfg_set_head(cfg, (mb >> 4) & 1);
+    ru_cfg_set_qk_norm(cfg, (mb >> 1) & 1);
+    ru_cfg_set_attn_gate(cfg, (mb >> 2) & 1);
+    var np = ru_params_count(cfg);
+    _gd_word(np);
+    var params = t_alloc(np);
+    fill_det(params, np, 0);
+    var tokens = t_alloc(T);
+    var i = 0;
+    while (i < T) { store64(tokens + i * 8, (i * 3 + 1) % V); i = i + 1; }
+    var logits = t_alloc(T * V);
+    var probs = t_alloc(T * V);
+    _gd_word(ru_model_fwd(cfg, params, tokens, logits, probs));
+    _gd_dump(logits, T * V);
+    _gd_dump(probs, T * V);
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T) {
+        _gd_word(ru_model_fwd_row(cfg, params, load64(tokens + pos * 8), pos, kv, row));
+        _gd_dump(row, V);
+        _gd_word(ru_argmax(row, V));
+        pos = pos + 1;
+    }
+    return 0;
+}
+
 # Build the whole dump into a fresh buffer. Returns its length in bytes, or -1 if
 # the text outgrew the buffer.
 fn gold_build(target): i64 {
@@ -366,6 +404,10 @@ fn gold_build(target): i64 {
     _gd_modern(4, 12, 2, 1, 20, "modern c12-hd6-mqa");
     _gd_modern(3, 16, 4, 2, 24, "modern c16-hd4-gqa");
     _gd_sigmoid("sigmoid sweep");
+    _gd_model_x(11, 16, 7, 4, 2, 2, 40, 0, 25, 1, 0, 0, "model-x llama-gqa");
+    _gd_model_x(9, 12, 6, 2, 1, 2, 20, 1, 31, 1, 0, 0, "model-x all-bias-mqa");
+    _gd_model_x(9, 12, 5, 3, 3, 2, 20, 0, 6, 0, 0, 0, "model-x qkn-gate-learned");
+    _gd_model_x(10, 16, 8, 2, 1, 2, 28, 0, 25, 1, 1000000, 500000, "model-x eps1e6-base500k");
     if (_gd_over == 1) { return 0 - 1; }
     return _gd_len;
 }

@@ -1,9 +1,25 @@
 # rupantara — Current State
 
-> **Last refresh**: 2026-12-15 (0.6.2) | **Cadence**: every release.
+> **Last refresh**: 2026-12-15 (0.7.0) | **Cadence**: every release.
 > `CLAUDE.md` is preferences/process; this file is volatile state.
 
 ## Version
+
+**0.7.0 (2026-12-15):** the two 0.7.x items behind the filed issues.
+
+- **An extended config descriptor**
+  ([ADR 0005](../adr/0005-extensible-config-descriptor.md), Accepted): an opt-in
+  24-slot form behind a marker in slot 7, with every 0 the GPT-2 default.
+  - **The model entries run the llama-class block from it:** RMSNorm, RoPE,
+    SwiGLU, an untied head, QK-norm and the gate.
+  - **Checked against attn11:** bit-identical to attn11 1.18.1's `model_forward`
+    over the same weights, with decode equal to batch.
+  - **One layout difference:** RoPE drops `pos_emb`, which attn11 keeps unread.
+- **Public `ru_` names for every layout helper**
+  ([ADR 0006](../adr/0006-public-layout-names.md), Accepted). The 35 underscore
+  names are aliases through 1.x.
+- **Nothing existing moved:** the plain descriptor, the 0.6 names and every
+  existing output, on both targets.
 
 **0.6.2 (2026-12-15):** the four filed issues in [`issues/`](issues/), repaired.
 Everything is additive, and every existing output keeps its bits on both targets.
@@ -58,7 +74,7 @@ hardening, optimization and repair sweep
 
 The surface is documented in [`docs/api.md`](../api.md).
 
-**Suite: 262 assertions in 11 files, green on x86_64 and on aarch64 (qemu).**
+**Suite: 331 assertions in 12 files, green on x86_64 and on aarch64 (qemu).**
 
 | Suite | Assertions |
 |---|---:|
@@ -69,12 +85,13 @@ The surface is documented in [`docs/api.md`](../api.md).
 | `decode` | 5 |
 | `gpu` | 11 |
 | `guard` | 94 |
-| `layout` | 35 |
+| `layout` | 37 |
 | `modern` | 30 |
+| `arch` | 67 |
 | `reference` | 29 |
-| `golden` | 3 (13,686 raw bit patterns per target, 23 cases) |
+| `golden` | 3 (14,514 raw bit patterns per target, 27 cases) |
 
-Fuzz runs 20,000 rounds × 9 properties with 0 failures, and there are 20
+Fuzz runs 20,000 rounds × 11 properties with 0 failures, and there are 22
 benchmarks. fmt, lint, vet and doc are clean.
 
 - Execution coverage was 22/22 public functions at 0.5.2.
@@ -168,16 +185,22 @@ Open from 0.6.2 (each needs the maintainer's go):
   (eps `ru_rms_eps()`), `ru_rope_fwd` (base `ru_rope_base()`), `ru_swiglu_fwd`
   and `ru_attn_gate_fwd`. rupantara's `modern` suite already holds each to
   attn11 1.18.1's code, bit for bit.
-- **Both consumers: move `[deps.rupantara]` to 0.6.2.** Nothing they call
-  changed.
+Open from 0.7.0 (each needs the maintainer's go):
+
+- **Both consumers: move `[deps.rupantara]` to 0.7.0.** It is additive over
+  0.6.1: nothing they call changed, and every output keeps its bits.
+
+- **attn11: add modern configs to `test_rupantara_parity`** once it re-folds.
+  It will need a repack around `pos_emb` under RoPE, as `tests/tcyr/arch.tcyr`
+  does.
+- **anukūlana: move to the public `ru_` names** in the release that adopts
+  0.7.0. For its llama import, allocate `ru_cfg_slots()` i64 and use
+  `ru_cfg_init_ext`.
 
 ## Next
 
 [`roadmap.md`](roadmap.md) plans 0.6 → 1.0. **0.6.x is complete**: rupantara
 0.6.0 and 0.6.1, with both consumers moved (attn11 1.15.3, anukūlana 1.5.1).
-Next is **0.7.x**, the API shape the freeze will lock.
-
-0.7.x fixes the API shape before the freeze, and 0.8.x is the freeze candidate.
-0.7.x's extensible config now carries the modern block's fields and anukūlana's
-constraints. The modern-block leaves landed in 0.6.2. Model entries that select
-them wait for that descriptor.
+**0.7.x is under way.** 0.7.0 shipped the extensible config and the public
+layout names. Remaining: the allocating entries, the GPU path and the
+reproducibility promise. 0.8.x is the freeze candidate.

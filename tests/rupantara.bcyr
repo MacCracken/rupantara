@@ -12,7 +12,8 @@
 #   - the modern-block leaves (0.6.2): ru_rms_fwd 64x768, ru_rope_fwd on 64 query rows of
 #     768 (12 heads), ru_swiglu_fwd 16x768 at F=2048 (8C/3), ru_attn_gate_fwd 16x768
 #   - ru_model_fwd / ru_model_fwd_row on a small GPT (V=1024 C=256 T=64 nh=4 NL=2 F=1024, bias),
-#     allocating and on caller scratch (the _s entries, 0.5.2)
+#     allocating and on caller scratch (the _s entries, 0.5.2); the same dims as a llama-class
+#     block under an extended descriptor (0.7.x)
 #   - GPT-2 small (V=50257 C=768 T=1024 nh=12 NL=12 F=3072, bias; 124M params, 1 GB f64,
 #     synthetic): a 128-token prefill through the T=1024 layout (ru_model_fwd_n_s, 0.6.0)
 #     and one decode step at pos=1023 (the full-context worst case), each with tokens/s
@@ -254,6 +255,45 @@ fn bench_model(): i64 {
     return 0;
 }
 
+# The bench model's shape as a llama-class block (0.7.x): RMSNorm, RoPE, SwiGLU at
+# F = 704 (about 8C/3, so the MLP holds GELU's parameters), an untied head, GQA (nkv 2), no
+# biases; the forward and one decode step on caller scratch.
+fn bench_model_x(): i64 {
+    var V = 1024; var C = 256; var T = 64; var nh = 4; var nkv = 2; var NL = 2; var F = 704;
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, 0);
+    ru_cfg_set_norm(cfg, 1, 0);
+    ru_cfg_set_pos(cfg, 1, 0, 0);
+    ru_cfg_set_mlp(cfg, 1);
+    ru_cfg_set_head(cfg, 1);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np);
+    _bfill(params, np, 26);
+    var tokens = t_alloc(T);
+    var i = 0;
+    while (i < T) { store64(tokens + i * 8, (i * 5 + 1) % V); i = i + 1; }
+    var logits = t_alloc(T * V);
+    var sc = t_alloc(ru_model_scratch_count(cfg));
+    var b1 = bench_new("ru_model_fwd_s llama-class (same dims, nkv=2, F=704)");
+    bench_batch_start(b1);
+    i = 0;
+    while (i < 5) { ru_model_fwd_s(cfg, params, tokens, logits, 0, sc); i = i + 1; }
+    bench_batch_stop(b1, 5);
+    bench_report(b1);
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var ds = t_alloc(ru_decode_scratch_count(cfg));
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T - 1) { ru_model_fwd_row_s(cfg, params, load64(tokens + pos * 8), pos, kv, row, ds); pos = pos + 1; }
+    var b2 = bench_new("ru_model_fwd_row_s llama-class pos=63");
+    bench_batch_start(b2);
+    i = 0;
+    while (i < 50) { ru_model_fwd_row_s(cfg, params, load64(tokens + pos * 8), pos, kv, row, ds); i = i + 1; }
+    bench_batch_stop(b2, 50);
+    bench_report(b2);
+    return 0;
+}
+
 # "    = <x.y> tokens/s" for a benchmark whose iteration processed ntok tokens (a line
 # bench-history.sh does not parse: it starts with '=')
 fn _bench_tps(b, ntok): i64 {
@@ -317,6 +357,7 @@ fn main(): i64 {
     bench_leaf_ops();
     bench_modern();
     bench_model();
+    bench_model_x();
     bench_gpt2();
     return 0;
 }

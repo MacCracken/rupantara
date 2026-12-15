@@ -586,3 +586,346 @@ fn _a11_gate_row(x_row, Wg, grow, concat_row, C): i64 {
     }
     return 0;
 }
+
+# ---- 6. the naive modern forward (0.7.x) -------------------------------------------
+# An independent plain-loop forward for an extended descriptor, written from the packed
+# layout documented in src/blocks.cyr and docs/api.md: its offsets are computed here, not
+# by rupantara's helpers, and the descriptor's slots are read raw. RMSNorm divides by the
+# root mean square, RoPE takes cos/sin from a range-reduced Taylor series, the sigmoid is
+# the one-branch 1/(1 + e^-z), and every sum is sequential: compared within a tolerance.
+# It checks the layout and the wiring (which norm, which rows rotate, which input the gate
+# reads, which matrix the head uses), which the bit-identity checks cannot.
+
+# RMSNorm per row: y = x / sqrt(sum(x^2) / C + eps) * g
+fn _nv_rms(x, g, y, M, C, eps): i64 {
+    var m = 0;
+    while (m < M) {
+        var s = f64_from(0);
+        var i = 0;
+        while (i < C) { var v = load64(x + (m * C + i) * 8); s = f64_add(s, f64_mul(v, v)); i = i + 1; }
+        var r = f64_sqrt(f64_add(f64_div(s, f64_from(C)), eps));
+        i = 0;
+        while (i < C) {
+            store64(y + (m * C + i) * 8, f64_mul(f64_div(load64(x + (m * C + i) * 8), r), load64(g + i * 8)));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# LayerNorm at eps (as _nv_ln, whose eps is 1e-5)
+fn _nv_ln_e(x, g, b, y, M, C, eps): i64 {
+    var m = 0;
+    while (m < M) {
+        var s = f64_from(0);
+        var i = 0;
+        while (i < C) { s = f64_add(s, load64(x + (m * C + i) * 8)); i = i + 1; }
+        var mu = f64_div(s, f64_from(C));
+        var v = f64_from(0);
+        i = 0;
+        while (i < C) {
+            var d = f64_sub(load64(x + (m * C + i) * 8), mu);
+            v = f64_add(v, f64_mul(d, d));
+            i = i + 1;
+        }
+        var sd = f64_sqrt(f64_add(f64_div(v, f64_from(C)), eps));
+        i = 0;
+        while (i < C) {
+            var xh = f64_div(f64_sub(load64(x + (m * C + i) * 8), mu), sd);
+            store64(y + (m * C + i) * 8, f64_add(f64_mul(xh, load64(g + i * 8)), load64(b + i * 8)));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# cos x into cs, sin x into cs + 8: x reduced to [-pi, pi], then 30-term Taylor series
+fn _nv_sincos(x, cs): i64 {
+    var tp = f64_mul(f64_from(2), F64_PI);
+    var r = f64_sub(x, f64_mul(f64_from(f64_to(f64_div(x, tp))), tp));
+    if (f64_gt(r, F64_PI) == 1) { r = f64_sub(r, tp); }
+    if (f64_lt(r, f64_sub(f64_from(0), F64_PI)) == 1) { r = f64_add(r, tp); }
+    var r2 = f64_mul(r, r);
+    var st = r; var ss = r;
+    var ct = f64_from(1); var cc = f64_from(1);
+    var n = 1;
+    while (n < 30) {
+        st = f64_div(f64_mul(f64_sub(f64_from(0), st), r2), f64_from((2 * n) * (2 * n + 1)));
+        ct = f64_div(f64_mul(f64_sub(f64_from(0), ct), r2), f64_from((2 * n - 1) * (2 * n)));
+        ss = f64_add(ss, st);
+        cc = f64_add(cc, ct);
+        n = n + 1;
+    }
+    store64(cs, cc);
+    store64(cs + 8, ss);
+    return 0;
+}
+
+# RoPE over X(T, width) from position 0: in each of nh heads, pair (2k, 2k+1) of row t
+# rotates by t * base^(-2k/hd)
+fn _nv_rope(X, T, width, nh, base): i64 {
+    var hd = width / nh;
+    var cs = t_alloc(2);
+    var t = 0;
+    while (t < T) {
+        var k = 0;
+        while (k < hd / 2) {
+            var th = f64_pow(base, f64_div(f64_from(0 - 2 * k), f64_from(hd)));
+            _nv_sincos(f64_mul(f64_from(t), th), cs);
+            var c = load64(cs); var s = load64(cs + 8);
+            var h = 0;
+            while (h < nh) {
+                var p = X + (t * width + h * hd + 2 * k) * 8;
+                var x0 = load64(p); var x1 = load64(p + 8);
+                store64(p, f64_sub(f64_mul(x0, c), f64_mul(x1, s)));
+                store64(p + 8, f64_add(f64_mul(x0, s), f64_mul(x1, c)));
+                h = h + 1;
+            }
+            k = k + 1;
+        }
+        t = t + 1;
+    }
+    return 0;
+}
+
+# 1 / (1 + e^-z)
+fn _nv_sigmoid(z): i64 {
+    return f64_div(f64_from(1), f64_add(f64_from(1), f64_exp(f64_sub(f64_from(0), z))));
+}
+
+# x += o over n elements
+fn _nv_acc(x, o, n): i64 {
+    var i = 0;
+    while (i < n) { store64(x + i * 8, f64_add(load64(x + i * 8), load64(o + i * 8))); i = i + 1; }
+    return 0;
+}
+
+# The whole forward of an extended descriptor cfg (slots read raw): tokens(T) ->
+# logits(T,V), from the documented packed layout.
+fn _naive_model_fwd_m(cfg, params, tokens, logits): i64 {
+    var V = load64(cfg); var C = load64(cfg + 8); var T = load64(cfg + 16);
+    var nh = load64(cfg + 24); var nkv = load64(cfg + 32); var NL = load64(cfg + 40);
+    var F = load64(cfg + 48); var bias = load64(cfg + 56) & 1;
+    var nk = load64(cfg + 64);
+    var einv = load64(cfg + 72);
+    if (einv == 0) { einv = 100000; }
+    var eps = f64_div(f64_from(1), f64_from(einv));
+    var pk = load64(cfg + 80);
+    var base = load64(cfg + 88);
+    if (base == 0) { base = 10000; }
+    var mk = load64(cfg + 104); var hk = load64(cfg + 112);
+    var qk = load64(cfg + 120); var gk = load64(cfg + 128);
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var base_sz = 4 * C + 2 * C * C + 2 * C * Ckv + 2 * C * F + F + C;
+    var tail = base_sz;
+    if (bias == 1) { tail = tail + 2 * C + 2 * Ckv; }
+    var qkw = 0; if (qk == 1) { qkw = 2 * hd; }
+    var gw = 0; if (gk == 1) { gw = C * C; }
+    var uw = 0; if (mk == 1) { uw = C * F + F; }
+    var blk = tail + qkw + gw + uw;
+    var emb = V * C;
+    if (pk == 0) { emb = emb + T * C; }
+    var x = t_alloc(T * C); var a = t_alloc(T * C);
+    var Q = t_alloc(T * C); var K = t_alloc(T * Ckv); var Vv = t_alloc(T * Ckv);
+    var at = t_alloc(T * C); var o = t_alloc(T * C); var gs = t_alloc(T * C);
+    var fc = t_alloc(T * F); var up = t_alloc(T * F);
+    var t = 0;
+    while (t < T) {
+        var tok = load64(tokens + t * 8);
+        var c = 0;
+        while (c < C) {
+            var e = load64(params + (tok * C + c) * 8);
+            if (pk == 0) { e = f64_add(e, load64(params + (V * C + t * C + c) * 8)); }
+            store64(x + (t * C + c) * 8, e);
+            c = c + 1;
+        }
+        t = t + 1;
+    }
+    var L = 0;
+    while (L < NL) {
+        var pb = params + (emb + L * blk) * 8;
+        var Wq = pb + 2 * C * 8;
+        var Wk = Wq + C * C * 8;
+        var Wv = Wk + C * Ckv * 8;
+        var Wo = Wv + C * Ckv * 8;
+        var ln2 = Wo + C * C * 8;
+        var W1 = ln2 + 2 * C * 8;
+        var b1 = W1 + C * F * 8;
+        var W2 = b1 + F * 8;
+        var b2 = W2 + F * C * 8;
+        var bq = 0; var bk = 0; var bv = 0; var bo = 0;
+        if (bias == 1) {
+            bq = pb + base_sz * 8; bk = bq + C * 8; bv = bk + Ckv * 8; bo = bv + Ckv * 8;
+        }
+        var qg = pb + tail * 8;
+        var kg = qg + hd * 8;
+        var Wg = pb + (tail + qkw) * 8;
+        var W3 = pb + (tail + qkw + gw) * 8;
+        var b3 = W3 + C * F * 8;
+        if (nk == 1) { _nv_rms(x, pb, a, T, C, eps); } else { _nv_ln_e(x, pb, pb + C * 8, a, T, C, eps); }
+        _nv_lin(a, Wq, bq, Q, T, C, C);
+        _nv_lin(a, Wk, bk, K, T, C, Ckv);
+        _nv_lin(a, Wv, bv, Vv, T, C, Ckv);
+        if (qk == 1) { _nv_rms(Q, qg, Q, T * nh, hd, eps); _nv_rms(K, kg, K, T * nkv, hd, eps); }
+        if (pk == 1) { _nv_rope(Q, T, C, nh, f64_from(base)); _nv_rope(K, T, Ckv, nkv, f64_from(base)); }
+        _nv_attn(Q, K, Vv, at, T, C, nh, nkv);
+        if (gk == 1) {
+            _nv_lin(a, Wg, 0, gs, T, C, C);
+            var gi = 0;
+            while (gi < T * C) {
+                store64(at + gi * 8, f64_mul(load64(at + gi * 8), _nv_sigmoid(load64(gs + gi * 8))));
+                gi = gi + 1;
+            }
+        }
+        _nv_lin(at, Wo, bo, o, T, C, C);
+        _nv_acc(x, o, T * C);
+        if (nk == 1) { _nv_rms(x, ln2, a, T, C, eps); } else { _nv_ln_e(x, ln2, ln2 + C * 8, a, T, C, eps); }
+        _nv_lin(a, W1, b1, fc, T, C, F);
+        if (mk == 1) {
+            _nv_lin(a, W3, b3, up, T, C, F);
+            var i = 0;
+            while (i < T * F) {
+                var z = load64(fc + i * 8);
+                store64(fc + i * 8, f64_mul(f64_mul(z, _nv_sigmoid(z)), load64(up + i * 8)));
+                i = i + 1;
+            }
+        } else {
+            _nv_gelu(fc, fc, T * F);
+        }
+        _nv_lin(fc, W2, b2, o, T, F, C);
+        _nv_acc(x, o, T * C);
+        L = L + 1;
+    }
+    var lnf = params + (emb + NL * blk) * 8;
+    if (nk == 1) { _nv_rms(x, lnf, a, T, C, eps); } else { _nv_ln_e(x, lnf, lnf + C * 8, a, T, C, eps); }
+    var head = params;
+    if (hk == 1) { head = lnf + 2 * C * 8; }
+    t = 0;
+    while (t < T) {
+        var v = 0;
+        while (v < V) {
+            var s = f64_from(0);
+            var c2 = 0;
+            while (c2 < C) {
+                s = f64_add(s, f64_mul(load64(a + (t * C + c2) * 8), load64(head + (v * C + c2) * 8)));
+                c2 = c2 + 1;
+            }
+            store64(logits + (t * V + v) * 8, s);
+            v = v + 1;
+        }
+        t = t + 1;
+    }
+    return 0;
+}
+
+# ---- 7. attn11 1.18.1's model_forward over the modern block ------------------------
+# attn11's model_forward with dropout off and its modern flags (mb: 1 RMSNorm, 2 QK-norm,
+# 4 the gate, 8 SwiGLU, 16 the untied head; pk: 1 RoPE), in attn11's own layout: pos_emb
+# is always allocated, and unread under RoPE. Composed from the functions attn11 runs —
+# the _a11_* pieces above (verbatim) and the ones attn11 already delegates to rupantara
+# (ru_ln_fwd, ru_gelu_fwd, ru_attn_core_fwd, the head row) — in model_forward's order:
+# embed_fwd_n's scalar loop, norm_fwd, attn_fwd_m (QK-norm or gate) or attn_fwd (RoPE
+# alone), the scalar residual loops, swiglu_fwd or the GELU MLP, the final norm_fwd, the
+# head. eps is attn11's 1e-5 and the RoPE base its 10000. The arch suite repacks the same
+# weights into rupantara's layout and compares the logits bit for bit: the parity
+# attn11's test_rupantara_parity will check once attn11 re-folds onto the extended
+# descriptor.
+fn _a11_model_fwd_m(V, C, T, nh, nkv, NL, F, bias, mb, pk, params, tokens, logits): i64 {
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var base_sz = 4 * C + 2 * C * C + 2 * C * Ckv + 2 * C * F + F + C;
+    var tail = base_sz;
+    if (bias == 1) { tail = tail + 2 * C + 2 * Ckv; }
+    var mt = 0;
+    if ((mb & 2) != 0) { mt = mt + 2 * hd; }
+    if ((mb & 4) != 0) { mt = mt + C * C; }
+    if ((mb & 8) != 0) { mt = mt + C * F + F; }
+    var blk = tail + mt;
+    var emb_end = V * C + T * C;
+    var x = t_alloc(T * C); var xmid = t_alloc(T * C); var a = t_alloc(T * C); var bb = t_alloc(T * C);
+    var att = t_alloc(T * C); var mlp = t_alloc(T * C); var f = t_alloc(T * C);
+    var m1 = t_alloc(T); var r1 = t_alloc(T);
+    var qraw = t_alloc(T * C); var kraw = t_alloc(T * Ckv);
+    var qrs = t_alloc(T * nh); var krs = t_alloc(T * nkv);
+    var gs = t_alloc(T * C); var cpre = t_alloc(T * C);
+    var fc = t_alloc(T * F); var up = t_alloc(T * F); var gg = t_alloc(T * F);
+    var ar = t_alloc(ru_attn_arena_size(T, C, nh, nkv));
+    var t = 0;
+    while (t < T) {
+        var tok = load64(tokens + t * 8);
+        var c = 0;
+        while (c < C) {
+            var e = load64(params + (tok * C + c) * 8);
+            if (pk == 0) { e = f64_add(e, load64(params + (V * C + t * C + c) * 8)); }
+            store64(x + (t * C + c) * 8, e);
+            c = c + 1;
+        }
+        t = t + 1;
+    }
+    var L = 0;
+    while (L < NL) {
+        var pb = params + (emb_end + L * blk) * 8;
+        var Wq = pb + 2 * C * 8; var Wk = Wq + C * C * 8; var Wv = Wk + C * Ckv * 8; var Wo = Wv + C * Ckv * 8;
+        var ln2 = Wo + C * C * 8;
+        var Wfc = ln2 + 2 * C * 8; var bfc = Wfc + C * F * 8; var Wp = bfc + F * 8; var bp = Wp + F * C * 8;
+        var bq = 0; var bk = 0; var bv = 0; var bo = 0;
+        if (bias == 1) { bq = pb + base_sz * 8; bk = bq + C * 8; bv = bk + Ckv * 8; bo = bv + Ckv * 8; }
+        var gq = 0; var gk = 0;
+        if ((mb & 2) != 0) { gq = pb + tail * 8; gk = gq + hd * 8; }
+        var Wg = 0;
+        if ((mb & 4) != 0) { Wg = pb + tail * 8; if ((mb & 2) != 0) { Wg = Wg + 2 * hd * 8; } }
+        var W3 = pb + tail * 8;
+        if ((mb & 2) != 0) { W3 = W3 + 2 * hd * 8; }
+        if ((mb & 4) != 0) { W3 = W3 + C * C * 8; }
+        var b3 = W3 + C * F * 8;
+        # norm_fwd
+        if ((mb & 1) != 0) { _a11_rms_fwd(x, pb, a, r1, T, C); } else { ru_ln_fwd(x, pb, pb + C * 8, a, m1, r1, T, C); }
+        # attn_fwd_m (QK-norm or the gate) or attn_fwd
+        var Qc = _ru_at_Qc(ar); var Kc = _ru_at_Kc(ar, T, C); var Vc = _ru_at_Vc(ar, T, C, Ckv);
+        var Pc = _ru_at_Pc(ar, T, C, Ckv); var concat = _ru_at_concat(ar, T, C, nh, Ckv);
+        if (gq != 0) {
+            linear_fwd(a, Wq, bq, qraw, T, C, C);
+            linear_fwd(a, Wk, bk, kraw, T, C, Ckv);
+            _a11_rms_fwd(qraw, gq, Qc, qrs, T * nh, hd);
+            _a11_rms_fwd(kraw, gk, Kc, krs, T * nkv, hd);
+        } else {
+            linear_fwd(a, Wq, bq, Qc, T, C, C);
+            linear_fwd(a, Wk, bk, Kc, T, C, Ckv);
+        }
+        linear_fwd(a, Wv, bv, Vc, T, C, Ckv);
+        if (pk == 1) {
+            _a11_rope_apply_fwd(Qc, T, 0, C, nh);
+            _a11_rope_apply_fwd(Kc, T, 0, Ckv, nkv);
+        }
+        ru_attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv);
+        if (Wg != 0) { _a11_gate(a, Wg, gs, concat, cpre, T, C); }
+        linear_fwd(concat, Wo, bo, att, T, C, C);
+        var i = 0;
+        while (i < T * C) { store64(xmid + i * 8, f64_add(load64(x + i * 8), load64(att + i * 8))); i = i + 1; }
+        if ((mb & 1) != 0) {
+            _a11_rms_fwd(xmid, ln2, bb, r1, T, C);
+        } else {
+            ru_ln_fwd(xmid, ln2, ln2 + C * 8, bb, m1, r1, T, C);
+        }
+        if ((mb & 8) != 0) {
+            _a11_swiglu_fwd(bb, Wfc, bfc, W3, b3, Wp, bp, fc, up, gg, mlp, T, C, F);
+        } else {
+            linear_fwd(bb, Wfc, bfc, fc, T, C, F);
+            ru_gelu_fwd(fc, gg, T * F);
+            linear_fwd(gg, Wp, bp, mlp, T, F, C);
+        }
+        i = 0;
+        while (i < T * C) { store64(x + i * 8, f64_add(load64(xmid + i * 8), load64(mlp + i * 8))); i = i + 1; }
+        L = L + 1;
+    }
+    var lnf = params + (emb_end + NL * blk) * 8;
+    if ((mb & 1) != 0) { _a11_rms_fwd(x, lnf, f, r1, T, C); } else { ru_ln_fwd(x, lnf, lnf + C * 8, f, m1, r1, T, C); }
+    var head = params;
+    if ((mb & 16) != 0) { head = lnf + 2 * C * 8; }
+    t = 0;
+    while (t < T) { ru_head_fwd_row(f + t * C * 8, head, logits + t * V * 8, C, V); t = t + 1; }
+    return 0;
+}

@@ -1,4 +1,4 @@
-# rupantara API (0.6.2)
+# rupantara API (0.7.0)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
@@ -40,23 +40,67 @@ these should run `ru_cfg_check` once first.
 
 ## The config
 
-`ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias)` fills a caller-owned
-`i64[8]`: vocabulary, width, context (window length), query heads, K/V heads,
-layers, MLP hidden width, and 0/1 for attention biases. It stores the values as
-given.
+The descriptor is a caller-owned i64 array in one of two forms
+([ADR 0005](adr/0005-extensible-config-descriptor.md)).
 
-**The descriptor is 64 bytes, slots 0–7 in that order.** anukūlana stores those
-8 slots in every checkpoint (an F64 `[8]` tensor named `"cfg"`), and its frozen
-1.x API takes a caller-allocated 64-byte `cfg`. `tests/tcyr/layout.tcyr` checks
-the order and that nothing is written past byte 64. 0.7.x's extensible config
-keeps slots 0–7 meaning what they mean now (see `docs/development/roadmap.md`).
+**Plain: 8 slots, 64 bytes, the GPT-2 block.**
+`ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias)` fills it: vocabulary,
+width, context (window length), query heads, K/V heads, layers, MLP hidden
+width, and 0/1 for attention biases. It stores the values as given. rupantara
+never reads past byte 64 of a plain descriptor. anukūlana stores these 8 slots
+in every checkpoint (an F64 `[8]` tensor named `"cfg"`), and its frozen 1.x API
+takes a caller-allocated 64-byte `cfg`. `tests/tcyr/layout.tcyr` checks the
+order and that nothing is written past byte 64.
+
+**Extended: `ru_cfg_slots()` = 24 slots, 192 bytes, any block** (0.7.0).
+`ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, attn_bias)` writes slots 0–7,
+adds a marker into slot 7, and zeroes slots 8–23. The setters then choose the
+block's pieces. Every 0 is the GPT-2 default, so an extended descriptor left at
+its defaults is the plain one's model, with the same layout and bits.
+
+| Slot | Field | Values | Setter |
+|---|---|---|---|
+| 8 | norm kind | 0 LayerNorm, 1 RMSNorm | `ru_cfg_set_norm(cfg, kind, eps_inv)` |
+| 9 | norm eps | `N`, for eps = 1/N; 0 means 100000 (1e-5) | (the same) |
+| 10 | position kind | 0 learned absolute, 1 RoPE | `ru_cfg_set_pos(cfg, kind, base, scaling)` |
+| 11 | RoPE base | an integer; 0 means 10000 (llama 3: 500000) | (the same) |
+| 12 | RoPE scaling | 0 only (reserved for llama 3.1's) | (the same) |
+| 13 | MLP kind | 0 GELU, 1 SwiGLU | `ru_cfg_set_mlp(cfg, kind)` |
+| 14 | head kind | 0 tied to `tok_emb`, 1 untied | `ru_cfg_set_head(cfg, kind)` |
+| 15 | QK-norm | 0 none, 1 RMSNorm per head with one shared gain (Qwen3's form) | `ru_cfg_set_qk_norm(cfg, kind)` |
+| 16 | attention gate | 0 none, 1 `sigmoid(x Wg)` per element | `ru_cfg_set_attn_gate(cfg, kind)` |
+| 17–23 | reserved | 0 | |
+
+- **The eps applies to every norm** of the model (the block norms, the final norm and
+  QK-norm). It is built as 1/N, so N = 100000 gives attn11's and `ru_ln_fwd`'s 1e-5 bit
+  for bit.
+- **Every value is an integer below 2^53**, the marker included, so a descriptor stored
+  as f64 reads back exactly.
+- **The setters refuse a plain descriptor:** they return `RU_ERR_CFG` and write nothing,
+  because its 64 bytes end at slot 7. The readers return the default for every slot
+  past 7 of a plain descriptor, without reading past it.
+- **A llama-class model:**
+
+  ```
+  var cfg = t_alloc(ru_cfg_slots());
+  ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, 0);   # no attention biases
+  ru_cfg_set_norm(cfg, 1, 100000);                     # RMSNorm, eps 1e-5
+  ru_cfg_set_pos(cfg, 1, 500000, 0);                   # RoPE, base 500000
+  ru_cfg_set_mlp(cfg, 1);                              # SwiGLU
+  ru_cfg_set_head(cfg, 1);                             # untied head
+  ```
 
 `ru_cfg_check(cfg)` returns 0 or `RU_ERR_CFG`. It requires:
 
 - `V, C, T, nh, nkv, F >= 1` and `NL >= 0`
 - `C % nh == 0` (whole heads; `hd = C / nh`)
 - `nh % nkv == 0` (whole GQA groups; `nkv == nh` is MHA, `nkv == 1` is MQA)
-- `attn_bias` is 0 or 1
+- slot 7 is `attn_bias`, 0 or 1, or `attn_bias` plus the extended marker
+- for an extended descriptor, whose buffer must hold `ru_cfg_slots()` i64:
+  - each kind is 0 or 1, and eps and base are non-negative;
+  - the RoPE fields are 0 without RoPE;
+  - under RoPE, the head dim is even and the scaling is 0;
+  - the reserved slots are 0
 - every buffer the config sizes stays within 2^56 elements, so no count or
   byte offset can wrap an i64
 
@@ -121,21 +165,39 @@ rows.
 
 ## Packed parameter layout
 
-The layout is byte-identical to attn11's MHA/dense layout. Offsets are in
-elements:
+Offsets are in elements:
 
 ```
-[ tok_emb (V*C) ][ pos_emb (T*C) ][ block_0 ] … [ block_{NL-1} ][ lnf_g (C) ][ lnf_b (C) ]
+[ tok_emb (V*C) ][ pos_emb (T*C) ][ block_0 ] … [ block_{NL-1} ][ lnf_g (C) ][ lnf_b (C) ][ head (V*C) ]
 block: ln1_g(C) ln1_b(C) Wq(C*C) Wk(C*Ckv) Wv(C*Ckv) Wo(C*C)
        ln2_g(C) ln2_b(C) Wfc(C*F) bfc(F) Wproj(F*C) bproj(C)
        [ bq(C) bk(Ckv) bv(Ckv) bo(C) ]        <- only when attn_bias == 1
+       [ qgain(hd) kgain(hd) ]                 <- only under QK-norm
+       [ Wg(C*C) ]                             <- only under the attention gate
+       [ W3(C*F) b3(F) ]                       <- only under SwiGLU
 ```
 
-The output head is weight-tied: `logits = LN_f(x) @ tok_emb^T`.
+- **`pos_emb` exists only under learned positions;** RoPE drops it.
+- **`head` exists only when untied.** A tied head is `tok_emb`:
+  `logits = norm_f(x) @ tok_emb^T`.
+- **SwiGLU:** `Wfc`/`bfc` are W1/b1 and `Wproj`/`bproj` are W2/b2:
+  `y = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`.
+- **RMSNorm:** the `ln1_b`, `ln2_b` and `lnf_b` slots stay, unread. A llama
+  import writes zeros there and in SwiGLU's biases, which llama does not have.
+- **The GPT-2 block is byte-identical to attn11's MHA/dense layout.** With
+  modern pieces on, the layout is attn11 1.18.1's, except that attn11 keeps
+  `pos_emb` under RoPE (allocated and unread). A parity test repacks by
+  skipping that region.
 
 **Layout helpers.** An importer that fills the buffer locates each field with
-the helpers below. They are underscore-named, but they are part of the layout
-contract and will not be renamed before v1.0.
+the helpers below. Since 0.7.0 they have public `ru_` names
+([ADR 0006](adr/0006-public-layout-names.md)). The 0.6 underscore names are
+aliases of them, kept through 1.x. The public name is the old one without its
+underscore and in lowercase, because cyrlint requires snake_case of a public
+name: `_cfg_V` is `ru_cfg_v`, `_cfg_Ckv` is `ru_cfg_ckv`, `_ru_o_Wq` is
+`ru_o_wq`, `_p_lnfg` is `ru_p_lnfg`. The exceptions: `_bq` is `ru_p_bq` (and
+`_bk`, `_bv`, `_bo`), `_ru_blk` is `ru_blk_size`, and `_ru_blk_base` is
+`ru_blk_base`.
 
 **anukūlana's consumer set is 29 of them** (counted in its 1.6.1 source,
 `docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md`):
@@ -143,18 +205,27 @@ the 8 slot readers `_cfg_V` to `_cfg_bias` (not `_cfg_Ckv`), `_ru_blk_base`,
 the 12 block offsets `_ru_o_ln1g` to `_ru_o_bproj`, the 4 model pointers, and
 `_bq` / `_bk` / `_bv` / `_bo`. `tests/tcyr/layout.tcyr` calls each by name and
 holds its value to the layout above, so a rename or a moved field fails
-`make test`. 0.7.x decides their public names (`docs/development/roadmap.md`).
+`make test`. It also holds each public name to its alias.
 
-- **Config fields:** `_cfg_V`, `_cfg_C`, `_cfg_T`, `_cfg_nh`, `_cfg_nkv`,
-  `_cfg_NL`, `_cfg_F`, `_cfg_bias`, `_cfg_Ckv`
-- **Block base:** `_ru_blk_base(cfg, L)`, the element offset of block `L`, and
-  `_ru_blk(cfg)`, the element count of one block
-- **Offsets within a block:** `_ru_o_ln1g`, `_ru_o_ln1b`, `_ru_o_Wq`,
-  `_ru_o_Wk`, `_ru_o_Wv`, `_ru_o_Wo`, `_ru_o_ln2g`, `_ru_o_ln2b`, `_ru_o_Wfc`,
-  `_ru_o_bfc`, `_ru_o_Wproj`, `_ru_o_bproj`, `_ru_o_bq`, `_ru_o_bk`,
-  `_ru_o_bv`, `_ru_o_bo`
-- **Pointers:** `_p_tokemb`, `_p_posemb`, `_p_lnfg`, `_p_lnfb`, and `_bq` /
-  `_bk` / `_bv` / `_bo` (0 when `attn_bias == 0`)
+- **Config readers:** `ru_cfg_v`, `ru_cfg_c`, `ru_cfg_t`, `ru_cfg_nh`,
+  `ru_cfg_nkv`, `ru_cfg_nl`, `ru_cfg_f`, `ru_cfg_bias`, `ru_cfg_ckv`; and for the
+  extended slots `ru_cfg_ext` (1 when extended), `ru_cfg_norm_kind`,
+  `ru_cfg_norm_eps_inv`, `ru_cfg_pos_kind`, `ru_cfg_rope_base`,
+  `ru_cfg_rope_scaling`, `ru_cfg_mlp_kind`, `ru_cfg_head_kind`,
+  `ru_cfg_qk_norm`, `ru_cfg_attn_gate` (each the default on a plain descriptor)
+- **Blocks:** `ru_blk_base(cfg, L)`, the element offset of block `L`, and
+  `ru_blk_size(cfg)`, the element count of one block
+- **Offsets within a block:** `ru_o_ln1g`, `ru_o_ln1b`, `ru_o_wq`, `ru_o_wk`,
+  `ru_o_wv`, `ru_o_wo`, `ru_o_ln2g`, `ru_o_ln2b`, `ru_o_wfc`, `ru_o_bfc`,
+  `ru_o_wproj`, `ru_o_bproj`, `ru_o_bq`, `ru_o_bk`, `ru_o_bv`, `ru_o_bo`,
+  `ru_o_qgain`, `ru_o_kgain`, `ru_o_gate`, `ru_o_w3`, `ru_o_b3` (each valid
+  when its piece is on)
+- **Pointers** (byte addresses):
+  - **Whole model:** `ru_p_tokemb(params)`, `ru_p_posemb(params, cfg)` (0 under
+    RoPE), `ru_p_lnfg`, `ru_p_lnfb`, and `ru_p_head` (`tok_emb` when tied).
+  - **Per block:** `ru_p_bq`, `ru_p_bk`, `ru_p_bv`, `ru_p_bo`, `ru_p_qgain`,
+    `ru_p_kgain`, `ru_p_gate`, `ru_p_w3` and `ru_p_b3`, each `(cfg, pblk)` and 0
+    when its piece is off.
 
 ## Building blocks (leaf kernels)
 
@@ -171,23 +242,32 @@ holds its value to the layout above, so a rename or a moved field fails
 | `ru_embed_fwd(tokens, tok_emb, pos_emb, x0, n, C)` | `x0[t] = tok_emb[tokens[t]] + pos_emb[t]` |
 | `ru_head_fwd_row(f_row, tok_emb, logits_row, C, V)` / `ru_head_fwd(f, tok_emb, logits, n, C, V)` | The weight-tied head. |
 | `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
-| `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
+| `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
 | `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.6.2 → 602) |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.7.0 → 700) |
 
 ## The modern-block leaves (0.6.2)
 
 The llama-class pieces, each ported verbatim from attn11 1.18.1 and held to
 attn11's own code bit for bit (`tests/tcyr/modern.tcyr`, fuzz P8). The why is
-in [ADR 0004](adr/0004-modern-block-leaves.md). They are leaf kernels: no model
-entry selects them yet, because the config fields that would are the 0.7.x
-extensible-config decision. A consumer composes them with the existing leaves.
+in [ADR 0004](adr/0004-modern-block-leaves.md).
+
+**Since 0.7.0 the model entries run them** from an extended descriptor (above):
+`ru_model_fwd(_s)`, `ru_model_fwd_n(_s)`, `ru_model_fwd_row(_s)` and
+`ru_block_fwd`.
+- **Same scratch:** the scratch and KV-cache sizes are unchanged.
+- **Same guarantees:** decode equals batch and a prefix equals its rows, bit for bit.
+- **Checked twice:** `tests/tcyr/arch.tcyr` holds the forward to attn11 1.18.1's
+  `model_forward` over the same weights, bit for bit. It also holds it to an
+  independent naive forward, within 1e-9.
+
+The leaves below remain for a consumer building its own forward.
 
 | Function | Shape / notes |
 |---|---|
 | `ru_rms_fwd(x, gamma, y, rstd, M, C, eps)` | RMSNorm per row: `y = x · rstd · gamma`, `rstd = 1/sqrt(mean(x²) + eps)`, no beta. `eps` is an f64; `ru_rms_eps()` is attn11's 1e-5 (checkpoints also use 1e-6). Writes `rstd(M)` unless `rstd` is 0. `y` may alias `x`. |
 | `ru_rope_fwd(X, rows, pos0, width, nh, base)` | RoPE in place over `X(rows, width)`: row `r` at position `pos0 + r`, `nh` heads of `hd = width/nh`, each **interleaved** pair `(2k, 2k+1)` rotated by `(pos0 + r) · base^(-2k/hd)`. `base` is an f64; `ru_rope_base()` is attn11's 10000 (llama 3: 500000). `hd` should be even, `base >= 1`. One row at `pos0 = pos` is the decode form, bit-identical to the batch row. |
-| `ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)` | `y = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`. `fc`, `up`, `h` are `M·F` scratch. Any bias may be 0. `y` must not overlap the scratch. |
+| `ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)` | `y = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`. `fc`, `up`, `h` are `M·F` scratch; `h` may alias `fc` or `up` (the model entries write it over `fc`). Any bias may be 0. `y` must not overlap the scratch. |
 | `ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C)` | `gs = sigmoid(x Wg)` (`Wg` is C × C, no bias), then `concat *= gs`, before Wo. `cpre`, when not 0, receives the ungated `concat`. |
 | `ru_sigmoid_fwd(x, y, n)` | The two-branch stable sigmoid. `y` may alias `x`. |
 

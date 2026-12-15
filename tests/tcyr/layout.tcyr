@@ -4,6 +4,8 @@
 # (docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md). This suite
 # calls each of the 29 by name, so a rename fails the build, and holds every offset to a
 # value worked out by hand from the layout in docs/api.md, so a moved field fails here.
+# Since 0.7.x the 29 are aliases of public ru_* names (ADR 0006); this suite also holds
+# each public name to its alias.
 include "src/lib.cyr"
 include "lib/assert.cyr"
 include "tests/common.cyr"     # fill_sentinel, SENTINEL
@@ -81,12 +83,73 @@ fn test_pointers() {
     return 0;
 }
 
+# The public names (0.7.x, ADR 0006) equal the 0.6 underscore names they replace, on a
+# plain and an extended descriptor, with and without biases.
+fn _names_diff(cfg): i64 {
+    var d = 0;
+    var params = 65536;
+    var pblk = params + ru_blk_base(cfg, 1) * 8;
+    if (ru_cfg_v(cfg) != _cfg_V(cfg)) { d = d + 1; }
+    if (ru_cfg_c(cfg) != _cfg_C(cfg)) { d = d + 1; }
+    if (ru_cfg_t(cfg) != _cfg_T(cfg)) { d = d + 1; }
+    if (ru_cfg_nh(cfg) != _cfg_nh(cfg)) { d = d + 1; }
+    if (ru_cfg_nkv(cfg) != _cfg_nkv(cfg)) { d = d + 1; }
+    if (ru_cfg_nl(cfg) != _cfg_NL(cfg)) { d = d + 1; }
+    if (ru_cfg_f(cfg) != _cfg_F(cfg)) { d = d + 1; }
+    if (ru_cfg_bias(cfg) != _cfg_bias(cfg)) { d = d + 1; }
+    if (ru_cfg_ckv(cfg) != _cfg_Ckv(cfg)) { d = d + 1; }
+    if (ru_o_ln1g(cfg) != _ru_o_ln1g(cfg)) { d = d + 1; }
+    if (ru_o_ln1b(cfg) != _ru_o_ln1b(cfg)) { d = d + 1; }
+    if (ru_o_wq(cfg) != _ru_o_Wq(cfg)) { d = d + 1; }
+    if (ru_o_wk(cfg) != _ru_o_Wk(cfg)) { d = d + 1; }
+    if (ru_o_wv(cfg) != _ru_o_Wv(cfg)) { d = d + 1; }
+    if (ru_o_wo(cfg) != _ru_o_Wo(cfg)) { d = d + 1; }
+    if (ru_o_ln2g(cfg) != _ru_o_ln2g(cfg)) { d = d + 1; }
+    if (ru_o_ln2b(cfg) != _ru_o_ln2b(cfg)) { d = d + 1; }
+    if (ru_o_wfc(cfg) != _ru_o_Wfc(cfg)) { d = d + 1; }
+    if (ru_o_bfc(cfg) != _ru_o_bfc(cfg)) { d = d + 1; }
+    if (ru_o_wproj(cfg) != _ru_o_Wproj(cfg)) { d = d + 1; }
+    if (ru_o_bproj(cfg) != _ru_o_bproj(cfg)) { d = d + 1; }
+    if (ru_o_bq(cfg) != _ru_o_bq(cfg)) { d = d + 1; }
+    if (ru_o_bk(cfg) != _ru_o_bk(cfg)) { d = d + 1; }
+    if (ru_o_bv(cfg) != _ru_o_bv(cfg)) { d = d + 1; }
+    if (ru_o_bo(cfg) != _ru_o_bo(cfg)) { d = d + 1; }
+    if (ru_blk_size(cfg) != _ru_blk(cfg)) { d = d + 1; }
+    if (ru_blk_base(cfg, 2) != _ru_blk_base(cfg, 2)) { d = d + 1; }
+    if (ru_p_tokemb(params) != _p_tokemb(params)) { d = d + 1; }
+    if (ru_p_posemb(params, cfg) != _p_posemb(params, cfg)) { d = d + 1; }
+    if (ru_p_lnfg(params, cfg) != _p_lnfg(params, cfg)) { d = d + 1; }
+    if (ru_p_lnfb(params, cfg) != _p_lnfb(params, cfg)) { d = d + 1; }
+    if (ru_p_bq(cfg, pblk) != _bq(cfg, pblk)) { d = d + 1; }
+    if (ru_p_bk(cfg, pblk) != _bk(cfg, pblk)) { d = d + 1; }
+    if (ru_p_bv(cfg, pblk) != _bv(cfg, pblk)) { d = d + 1; }
+    if (ru_p_bo(cfg, pblk) != _bo(cfg, pblk)) { d = d + 1; }
+    return d;
+}
+
+fn test_public_names() {
+    test_group("layout: the public names equal the 0.6 underscore names");
+    var a = alloc(64);
+    ru_cfg_init(a, 11, 12, 5, 4, 2, 3, 40, 1);
+    var b = alloc(64);
+    ru_cfg_init(b, 11, 12, 5, 4, 2, 3, 40, 0);
+    var x = alloc(ru_cfg_slots() * 8);
+    ru_cfg_init_ext(x, 11, 12, 5, 2, 1, 3, 40, 1);
+    ru_cfg_set_mlp(x, 1);
+    ru_cfg_set_qk_norm(x, 1);
+    assert_eq(_names_diff(a) + _names_diff(b) + _names_diff(x), 0,
+      "35 names x 3 descriptors (biases, none, extended): every pair equal");
+    assert_eq(ru_blk_size(a), 1528, "and still the hand-worked block of 1,528");
+    return 0;
+}
+
 # runs the suite; the exit code is the failure count
 fn main(): i64 {
     alloc_init();
     test_cfg_slots();
     test_block_offsets();
     test_pointers();
+    test_public_names();
     return assert_summary();
 }
 

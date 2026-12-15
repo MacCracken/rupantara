@@ -26,3 +26,5 @@ lives only in [`docs/development/state.md`](../development/state.md), never here
 | [0002](0002-optimizations-preserve-bits.md) | Accepted | A forward optimization must leave every output bit-identical |
 | [0003](0003-validate-at-model-entries.md) | Accepted | Validate at the model entries; leaf kernels trust their caller |
 | [0004](0004-modern-block-leaves.md) | Accepted | The modern-block leaves: attn11's forms, with checkpoint parameters as arguments |
+| [0005](0005-extensible-config-descriptor.md) | Accepted | An extensible config descriptor: an opt-in 24-slot form behind a marker in slot 7 |
+| [0006](0006-public-layout-names.md) | Accepted | Public names for the layout helpers; the underscore names stay as aliases through 1.x |

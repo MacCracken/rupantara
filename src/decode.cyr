@@ -55,17 +55,18 @@ fn ru_decode_kv_count(cfg): i64 {
     if (ru_cfg_check(cfg) != 0) { return RU_ERR_CFG(); }
     return _ru_decode_kv_c(cfg);
 }
-fn _ru_decode_kv_c(cfg): i64 { return _ru_mulc(2, _ru_mulc(_cfg_NL(cfg), _ru_mulc(_cfg_T(cfg), _cfg_Ckv(cfg)))); }
-fn _ru_kv_k(kv, cfg, L): i64 { return kv + (L * _cfg_T(cfg) * _cfg_Ckv(cfg)) * 8; }
-fn _ru_kv_v(kv, cfg, L): i64 { return kv + ((_cfg_NL(cfg) + L) * _cfg_T(cfg) * _cfg_Ckv(cfg)) * 8; }
+fn _ru_decode_kv_c(cfg): i64 { return _ru_mulc(2, _ru_mulc(ru_cfg_nl(cfg), _ru_mulc(ru_cfg_t(cfg), ru_cfg_ckv(cfg)))); }
+fn _ru_kv_k(kv, cfg, L): i64 { return kv + (L * ru_cfg_t(cfg) * ru_cfg_ckv(cfg)) * 8; }
+fn _ru_kv_v(kv, cfg, L): i64 { return kv + ((ru_cfg_nl(cfg) + L) * ru_cfg_t(cfg) * ru_cfg_ckv(cfg)) * 8; }
 
 # ---- decode-step scratch: rx ra rattn rconcat rq rb rmlp af (C each) | rfc rgg
-# (F each) | rprow (T) | rm rr rm2 rr2 meanf rstdf (1 each). Every slot is written
-# before it is read, so one block serves a whole decode sequence without clearing.
+# (F each) | rprow (T) | rm rr rm2 rr2 meanf rstdf (1 each). The same for every block
+# kind: the gate's values use rb, SwiGLU's up branch rgg. Every slot is written before it
+# is read, so one block serves a whole decode sequence without clearing.
 fn _ru_decode_scratch_c(cfg): i64 {
-    var s = _ru_mulc(8, _cfg_C(cfg));
-    s = _ru_addc(s, _ru_mulc(2, _cfg_F(cfg)));
-    s = _ru_addc(s, _cfg_T(cfg));
+    var s = _ru_mulc(8, ru_cfg_c(cfg));
+    s = _ru_addc(s, _ru_mulc(2, ru_cfg_f(cfg)));
+    s = _ru_addc(s, ru_cfg_t(cfg));
     return _ru_addc(s, 6);
 }
 
@@ -84,8 +85,8 @@ fn _ru_decode_args(cfg, params, tok, pos, kv, logits): i64 {
     var rc = ru_cfg_check(cfg);
     if (rc != 0) { return rc; }
     if (params == 0 || kv == 0 || logits == 0) { return RU_ERR_ARG(); }
-    if (tok < 0 || tok >= _cfg_V(cfg)) { return RU_ERR_TOKEN(); }
-    if (pos < 0 || pos >= _cfg_T(cfg)) { return RU_ERR_POS(); }
+    if (tok < 0 || tok >= ru_cfg_v(cfg)) { return RU_ERR_TOKEN(); }
+    if (pos < 0 || pos >= ru_cfg_t(cfg)) { return RU_ERR_POS(); }
     return RU_OK();
 }
 
@@ -114,14 +115,43 @@ fn ru_model_fwd_row(cfg, params, tok, pos, kv, logits): i64 {
     return _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, t_alloc(_ru_decode_scratch_c(cfg)));
 }
 
+# The modern attention for one row at position pos (attn11 1.18.1's attn_fwd_row_m, with
+# the batch path's per-row arithmetic): project x_row, append K and V at pos, normalize
+# the query row and the appended K row in place under QK-norm, rotate both by pos under
+# RoPE, the single-row core, the gate (grow: C scratch), then Wo. Bit-identical to row pos
+# of _ru_attn_m: each piece is row-wise, and RoPE computes position pos's rotation from
+# pos directly.
+fn _ru_attn_row_m(cfg, pblk, x_row, out_row, Kc, Vc, prow, concat_row, q_row, grow, pos): i64 {
+    var C = ru_cfg_c(cfg);
+    var nh = ru_cfg_nh(cfg);
+    var nkv = ru_cfg_nkv(cfg);
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var krow = Kc + pos * Ckv * 8;
+    linear_fwd(x_row, pblk + ru_o_wq(cfg) * 8, ru_p_bq(cfg, pblk), q_row, 1, C, C);
+    linear_fwd(x_row, pblk + ru_o_wk(cfg) * 8, ru_p_bk(cfg, pblk), krow, 1, C, Ckv);
+    linear_fwd(x_row, pblk + ru_o_wv(cfg) * 8, ru_p_bv(cfg, pblk), Vc + pos * Ckv * 8, 1, C, Ckv);
+    if (ru_cfg_qk_norm(cfg) == 1) {
+        ru_rms_fwd(q_row, ru_p_qgain(cfg, pblk), q_row, 0, nh, hd, _ru_norm_eps(cfg));
+        ru_rms_fwd(krow, ru_p_kgain(cfg, pblk), krow, 0, nkv, hd, _ru_norm_eps(cfg));
+    }
+    if (ru_cfg_pos_kind(cfg) == 1) {
+        ru_rope_fwd(q_row, 1, pos, C, nh, _ru_rope_base_f(cfg));
+        ru_rope_fwd(krow, 1, pos, Ckv, nkv, _ru_rope_base_f(cfg));
+    }
+    ru_attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv);
+    if (ru_cfg_attn_gate(cfg) == 1) { ru_attn_gate_fwd(x_row, ru_p_gate(cfg, pblk), grow, concat_row, 0, 1, C); }
+    linear_fwd(concat_row, pblk + ru_o_wo(cfg) * 8, ru_p_bo(cfg, pblk), out_row, 1, C, C);
+    return 0;
+}
+
 # The decode step over validated arguments and a scratch block (layout above).
 fn _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch): i64 {
-    var V = _cfg_V(cfg);
-    var C = _cfg_C(cfg);
-    var nh = _cfg_nh(cfg);
-    var nkv = _cfg_nkv(cfg);
-    var NL = _cfg_NL(cfg);
-    var F = _cfg_F(cfg);
+    var V = ru_cfg_v(cfg);
+    var C = ru_cfg_c(cfg);
+    var nh = ru_cfg_nh(cfg);
+    var nkv = ru_cfg_nkv(cfg);
+    var NL = ru_cfg_nl(cfg);
     var rx = scratch;
     var ra = rx + C * 8;
     var rattn = ra + C * 8;
@@ -131,34 +161,53 @@ fn _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch): i64 {
     var rmlp = rb + C * 8;
     var af = rmlp + C * 8;
     var rfc = af + C * 8;
-    var rgg = rfc + F * 8;
-    var rprow = rgg + F * 8;
-    var rm = rprow + _cfg_T(cfg) * 8;
+    var rgg = rfc + ru_cfg_f(cfg) * 8;
+    var rprow = rgg + ru_cfg_f(cfg) * 8;
+    var rm = rprow + ru_cfg_t(cfg) * 8;
     var rr = rm + 8;
     var rm2 = rr + 8;
     var rr2 = rm2 + 8;
     var meanf = rr2 + 8;
     var rstdf = meanf + 8;
-    # embed this token at position `pos` (token + learned-absolute position)
-    _ru_add_rows(rx, _p_tokemb(params) + tok * C * 8, _p_posemb(params, cfg) + pos * C * 8, C);
+    # embed this token at position `pos`: _ru_embed's arithmetic on one row
+    _ru_embed_row(cfg, params, tok, pos, rx);
     var L = 0;
     while (L < NL) {
-        var pblk = params + _ru_blk_base(cfg, L) * 8;
-        # x' = rx + Attn(LN1(rx))
-        ru_ln_fwd(rx, pblk + _ru_o_ln1g(cfg) * 8, pblk + _ru_o_ln1b(cfg) * 8, ra, rm, rr, 1, C);
-        ru_attn_fwd_row(pblk + _ru_o_Wq(cfg) * 8, _bq(cfg, pblk), pblk + _ru_o_Wk(cfg) * 8, _bk(cfg, pblk),
-          pblk + _ru_o_Wv(cfg) * 8, _bv(cfg, pblk), pblk + _ru_o_Wo(cfg) * 8, _bo(cfg, pblk),
-          ra, rattn, _ru_kv_k(kv, cfg, L), _ru_kv_v(kv, cfg, L), rprow, rconcat, rq, pos, C, nh, nkv);
+        var pblk = params + ru_blk_base(cfg, L) * 8;
+        # x' = rx + Attn(Norm1(rx))
+        _ru_norm(cfg, rx, pblk + ru_o_ln1g(cfg) * 8, pblk + ru_o_ln1b(cfg) * 8, ra, rm, rr, 1, C);
+        if (_ru_attn_modern(cfg) == 1) {
+            _ru_attn_row_m(cfg, pblk, ra, rattn, _ru_kv_k(kv, cfg, L), _ru_kv_v(kv, cfg, L), rprow, rconcat,
+              rq, rb, pos);
+        } else {
+            ru_attn_fwd_row(pblk + ru_o_wq(cfg) * 8, ru_p_bq(cfg, pblk), pblk + ru_o_wk(cfg) * 8,
+              ru_p_bk(cfg, pblk), pblk + ru_o_wv(cfg) * 8, ru_p_bv(cfg, pblk), pblk + ru_o_wo(cfg) * 8,
+              ru_p_bo(cfg, pblk), ra, rattn, _ru_kv_k(kv, cfg, L), _ru_kv_v(kv, cfg, L), rprow, rconcat, rq,
+              pos, C, nh, nkv);
+        }
         _ru_add_rows(rx, rx, rattn, C);
-        # x'' = rx + MLP(LN2(rx))
-        ru_ln_fwd(rx, pblk + _ru_o_ln2g(cfg) * 8, pblk + _ru_o_ln2b(cfg) * 8, rb, rm2, rr2, 1, C);
-        ru_mlp_fwd(rb, pblk + _ru_o_Wfc(cfg) * 8, pblk + _ru_o_bfc(cfg) * 8, pblk + _ru_o_Wproj(cfg) * 8,
-          pblk + _ru_o_bproj(cfg) * 8, rfc, rgg, rmlp, 1, C, F);
+        # x'' = rx + MLP(Norm2(rx))
+        _ru_norm(cfg, rx, pblk + ru_o_ln2g(cfg) * 8, pblk + ru_o_ln2b(cfg) * 8, rb, rm2, rr2, 1, C);
+        _ru_mlp(cfg, pblk, rb, rfc, rgg, rmlp, 1);
         _ru_add_rows(rx, rx, rmlp, C);
         L = L + 1;
     }
-    ru_ln_fwd(rx, _p_lnfg(params, cfg), _p_lnfb(params, cfg), af, meanf, rstdf, 1, C);
-    ru_head_fwd_row(af, _p_tokemb(params), logits, C, V);
+    _ru_norm(cfg, rx, ru_p_lnfg(params, cfg), ru_p_lnfb(params, cfg), af, meanf, rstdf, 1, C);
+    ru_head_fwd_row(af, ru_p_head(params, cfg), logits, C, V);
+    return 0;
+}
+
+# One token's embedding at position pos into x_row(C): the token row plus the position
+# row under learned positions (the residual add helper, as the batch embedding's
+# f64v_add), the token row alone under RoPE.
+fn _ru_embed_row(cfg, params, tok, pos, x_row): i64 {
+    var C = ru_cfg_c(cfg);
+    var src = ru_p_tokemb(params) + tok * C * 8;
+    if (ru_cfg_pos_kind(cfg) == 0) {
+        return _ru_add_rows(x_row, src, ru_p_posemb(params, cfg) + pos * C * 8, C);
+    }
+    var c = 0;
+    while (c < C) { store64(x_row + c * 8, load64(src + c * 8)); c = c + 1; }
     return 0;
 }
 

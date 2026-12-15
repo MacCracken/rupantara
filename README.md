@@ -44,8 +44,15 @@ RMSNorm, RoPE, the SwiGLU MLP and the attention gate. QK-norm and an untied
 head run on existing kernels. It also pins the layout helpers anukūlana packs
 through, and makes the softmax 5.6% faster with the same bits.
 
-**262 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
-and 20 benchmarks.
+0.7.0 runs the llama-class block through the model entries. An extended config
+descriptor (`ru_cfg_init_ext` and its setters) selects RMSNorm, RoPE, SwiGLU, an
+untied head, QK-norm and the attention gate, in any mix. The forward is
+bit-identical to attn11's own, and decode is bit-identical to the batch forward.
+The 64-byte GPT-2 descriptor is unchanged. Every layout helper also gains a
+public `ru_` name, with the old underscore names kept as aliases.
+
+**331 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
+and 22 benchmarks.
 Start with [`docs/api.md`](docs/api.md). See also
 [`docs/benchmarks.md`](docs/benchmarks.md), [`SECURITY.md`](SECURITY.md) and
 the [audit](docs/audit/2026-11-09-audit.md).
@@ -61,7 +68,7 @@ bit-identical** to attn11's `model_forward` on identical params
 per-layer K/V caches + `ru_argmax` greedy next-token. See
 [`docs/development/roadmap.md`](docs/development/roadmap.md) +
 [`docs/development/refold-plan.md`](docs/development/refold-plan.md). The Cyrius
-pin is in `cyrius.cyml` (6.7.18 as of 0.6.2).
+pin is in `cyrius.cyml` (6.7.18 as of 0.7.0).
 
 ## Build & test
 

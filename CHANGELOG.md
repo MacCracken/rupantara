@@ -6,6 +6,111 @@ surface is still moving, no API freeze until v1.0).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+0.7.x begins with the two items behind the filed issues: the extensible config, which
+lets the model entries run the llama-class block, and public names for the layout
+helpers. Both are additive: a plain 8-slot descriptor, every 0.6 name and every existing
+output keep working, bit for bit, on x86_64 and aarch64.
+
+### Added
+
+- **An extended config descriptor** ([ADR 0005](docs/adr/0005-extensible-config-descriptor.md)).
+  - **The form:**
+    - `ru_cfg_slots()` (24) i64, from `ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, attn_bias)`.
+      It is marked by a value added into slot 7, and slots 8–23 are zeroed.
+    - Six setters choose the block: `ru_cfg_set_norm(cfg, kind, eps_inv)`,
+      `ru_cfg_set_pos(cfg, kind, base, scaling)`, `ru_cfg_set_mlp`, `ru_cfg_set_head`,
+      `ru_cfg_set_qk_norm` and `ru_cfg_set_attn_gate`.
+    - Slots 8–16 hold RMSNorm, eps as 1/N, RoPE and its integer base, a reserved RoPE
+      scaling slot, SwiGLU, the untied head, QK-norm and the gate. Slots 17–23 are
+      reserved.
+  - **Defaults:** every 0 is the GPT-2 default. An extended descriptor at its defaults
+    has the plain one's layout and bits.
+  - **anukūlana's constraints hold**
+    (`docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md`):
+    - the 8-slot descriptor is unchanged, and a 64-byte buffer is never read past;
+    - the setters refuse a plain descriptor and write nothing;
+    - every value, the marker included, is an integer below 2^53, so a descriptor
+      survives a round trip through f64.
+  - **`ru_cfg_check` validates every new slot** and keeps rejecting attn_bias 2–6.
+- **The model entries run the llama-class block**
+  (`docs/development/issues/2026-12-12-attn11-modern-block-forward-leaves.md`, step 1;
+  steps 2 and 3, the entries and their parity, on rupantara's side).
+  - **Which entries:** `ru_model_fwd(_s)`, `ru_model_fwd_n(_s)`, `ru_model_fwd_row(_s)`
+    and `ru_block_fwd` select each piece from the descriptor: RMSNorm at any eps, RoPE
+    at any base, SwiGLU, an untied head, QK-norm and the attention gate, in any mix,
+    over MHA/GQA/MQA, with or without attention biases.
+  - **Same sizes:** scratch and KV-cache sizes are unchanged. The gate borrows `b`, and
+    SwiGLU writes `h` over `fc`.
+  - **The layout** appends the new parameters as attn11 does: per block, after the
+    attention biases, the QK-norm gains, Wg, then W3 and b3; then the untied head after
+    `lnf_b`.
+    - RMSNorm's beta slots and SwiGLU's biases are kept, zeros for llama.
+    - **RoPE drops `pos_emb`,** which attn11 keeps allocated and unread. For Llama 3.2
+      1B at its full context that table is 268M parameters.
+- **Public names for every layout helper** ([ADR 0006](docs/adr/0006-public-layout-names.md)):
+  `ru_cfg_*`, `ru_o_*`, `ru_blk_base`, `ru_blk_size` and `ru_p_*`.
+  - **New, for the extended slots and the tail:** `ru_cfg_ext`, `ru_cfg_norm_kind`,
+    `ru_cfg_norm_eps_inv`, `ru_cfg_pos_kind`, `ru_cfg_rope_base`, `ru_cfg_rope_scaling`,
+    `ru_cfg_mlp_kind`, `ru_cfg_head_kind`, `ru_cfg_qk_norm`, `ru_cfg_attn_gate`,
+    `ru_o_qgain`, `ru_o_kgain`, `ru_o_gate`, `ru_o_w3`, `ru_o_b3`, `ru_p_head`,
+    `ru_p_qgain`, `ru_p_kgain`, `ru_p_gate`, `ru_p_w3` and `ru_p_b3`.
+
+### Changed
+
+- **The 35 underscore helpers of 0.6 are now aliases** of the public names, kept
+  through 1.x. anukūlana's 29 among them compile and return what they did. `ru_p_posemb`
+  / `_p_posemb` return 0 under RoPE, whose layout has no `pos_emb`. `src/` itself calls
+  only the public names.
+- **The model entries run every norm at the descriptor's eps** (`_ru_ln_rows`). At the
+  default, 1/100000, that is `ru_ln_fwd` bit for bit, and the golden gate confirms it.
+- **`ru_swiglu_fwd`** documents that `h` may alias `fc` or `up`.
+
+### Tests
+
+- **`arch`, a new suite (67 assertions).**
+  - **Defaults:** an extended descriptor at its defaults gives the plain descriptor's
+    logits, probabilities and decode rows, bit for bit.
+  - **Rejections:** 16 malformed descriptors are rejected with nothing written. The
+    setters refuse a plain descriptor and write nothing past byte 64.
+  - **Layout:** the offsets are checked against values worked out by hand.
+  - **Against the naive forward:** within 1e-9 for each piece alone, llama, everything
+    together, and llama 3's eps and base. `_naive_model_fwd_m` is new in
+    `tests/reference.cyr`: plain loops, its own offsets, Taylor-series RoPE.
+  - **Against attn11, bit for bit,** in 8 configurations. `_a11_model_fwd_m` is attn11
+    1.18.1's `model_forward` composed from its own pieces in its own layout. The
+    weights are repacked around `pos_emb` under RoPE.
+  - **Bit-identity:** decode equals batch, a prefix equals its rows, dirty scratch is
+    harmless, and `ru_block_fwd`'s full arena equals the lean one.
+  - **Mutants:** six mutants of the new code were each killed (RoPE skipping K, the
+    gate's offset and input, `pos_emb` kept, a decode position off by one, the eps slot
+    ignored).
+- **`layout` +2:** every public name equals its underscore alias, on a plain descriptor,
+  one without biases, and an extended one.
+- **The golden gate gains four model cases** (`@model-x …`): llama-like GQA, all five
+  pieces with biases over MQA, QK-norm with the gate, and eps 1e-6 with base 500000.
+  14,514 values per target in 27 cases. **Append-only:** the first 13,711 lines of both
+  files are byte-identical to 0.6.2's.
+- **Fuzz P10 and P11.**
+  - **P10:** a random extended descriptor's forward, prefix and decode on dirty scratch,
+    bit for bit; the naive forward within 1e-9; and attn11's `model_forward`, bit for
+    bit.
+  - **P11:** a malformed slot is rejected and nothing is written.
+  - They have their own seeded stream, so P1–P9 see their old inputs. 20,000 rounds × 11
+    properties, 0 failures.
+- **Bench:** the bench model's dims as a llama-class block (`ru_model_fwd_s` and one
+  decode step). 53.5 ms against 63.8 for the GPT-2 block in the same run.
+
+### Docs
+
+- **ADR 0005** (the extensible descriptor) and **ADR 0006** (public names), both
+  Accepted.
+- **`docs/api.md`** documents the descriptor's two forms, the extended slots and setters,
+  the layout with its tail and untied head, and the public helpers and their aliases.
+- **`roadmap.md`** marks the two 0.7.x items done. The allocating entries, the GPU path
+  and the reproducibility promise remain.
+
 ## [0.6.2] - 2026-12-15
 
 Repairs the four filed issues in `docs/development/issues/`. Everything is additive: every

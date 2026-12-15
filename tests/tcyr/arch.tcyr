@@ -1,0 +1,318 @@
+# tests/tcyr/arch.tcyr — the extended config descriptor and the modern-block model
+# forward (0.7.x, ADR 0005):
+#   - an extended descriptor at its defaults is the GPT-2 block, bit for bit;
+#   - every malformed extended slot is rejected and nothing is written; the setters
+#     refuse a plain 64-byte descriptor and write nothing past it;
+#   - the layout's offsets, worked out by hand from docs/api.md;
+#   - ru_model_fwd == the naive plain-loop forward (tests/reference.cyr) within 1e-9, for
+#     each piece alone and together;
+#   - ru_model_fwd == attn11 1.18.1's model_forward over the same weights, repacked from
+#     attn11's layout, bit for bit (_a11_model_fwd_m);
+#   - decode == batch, the n-row forward == its prefix, dirty scratch, and ru_block_fwd's
+#     full arena == the model's lean one, bit for bit, under modern descriptors.
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/common.cyr"
+include "tests/reference.cyr"
+
+# An extended descriptor in fresh memory, with attn11's flag bits mb (1 RMSNorm, 2 QK-norm,
+# 4 the gate, 8 SwiGLU, 16 the untied head) and pk (1 RoPE), at the default eps and base.
+fn _xcfg(V, C, T, nh, nkv, NL, F, bias, mb, pk): i64 {
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, bias);
+    ru_cfg_set_norm(cfg, mb & 1, 0);
+    ru_cfg_set_pos(cfg, pk, 0, 0);
+    ru_cfg_set_mlp(cfg, (mb >> 3) & 1);
+    ru_cfg_set_head(cfg, (mb >> 4) & 1);
+    ru_cfg_set_qk_norm(cfg, (mb >> 1) & 1);
+    ru_cfg_set_attn_gate(cfg, (mb >> 2) & 1);
+    return cfg;
+}
+
+# tokens (i * 3 + 1) % V for T positions
+fn _toks(T, V): i64 {
+    var tk = t_alloc(T);
+    var i = 0;
+    while (i < T) { store64(tk + i * 8, (i * 3 + 1) % V); i = i + 1; }
+    return tk;
+}
+
+fn test_defaults() {
+    test_group("arch: an extended descriptor at its defaults is the GPT-2 block");
+    assert_eq(ru_cfg_slots(), 24, "ru_cfg_slots() == 24");
+    var d = 0;
+    var k = 0;
+    while (k < 3) {
+        var V = 9; var C = 8; var T = 5; var nh = 2; var nkv = 2; var NL = 2; var F = 32; var bias = 0;
+        if (k == 1) { bias = 1; }
+        if (k == 2) { V = 7; C = 12; T = 6; nh = 4; nkv = 2; NL = 3; F = 48; bias = 1; }
+        var p = t_alloc(8);
+        ru_cfg_init(p, V, C, T, nh, nkv, NL, F, bias);
+        var x = _xcfg(V, C, T, nh, nkv, NL, F, bias, 0, 0);
+        assert_eq(ru_cfg_ext(x) * 10 + ru_cfg_ext(p), 10, "ru_cfg_ext: 1 extended, 0 plain");
+        assert_eq(ru_cfg_bias(x), bias, "the marker leaves attn_bias readable");
+        assert_eq(ru_params_count(x), ru_params_count(p), "same parameter count");
+        var np = ru_params_count(p);
+        var params = t_alloc(np); fill_det(params, np, 3 + k);
+        var tk = _toks(T, V);
+        var l0 = t_alloc(T * V); var l1 = t_alloc(T * V);
+        var q0 = t_alloc(T * V); var q1 = t_alloc(T * V);
+        ru_model_fwd(p, params, tk, l0, q0);
+        ru_model_fwd(x, params, tk, l1, q1);
+        d = d + bits_diff(l0, l1, T * V) + bits_diff(q0, q1, T * V);
+        var kv0 = t_alloc(ru_decode_kv_count(p)); var kv1 = t_alloc(ru_decode_kv_count(x));
+        var r0 = t_alloc(V); var r1 = t_alloc(V);
+        var pos = 0;
+        while (pos < T) {
+            ru_model_fwd_row(p, params, load64(tk + pos * 8), pos, kv0, r0);
+            ru_model_fwd_row(x, params, load64(tk + pos * 8), pos, kv1, r1);
+            d = d + bits_diff(r0, r1, V);
+            pos = pos + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(d, 0, "logits, probs and decode rows bit-identical to the plain descriptor's");
+    var x2 = _xcfg(9, 8, 5, 2, 2, 2, 32, 0, 0, 0);
+    assert_eq(ru_cfg_norm_eps_inv(x2) + ru_cfg_rope_base(x2), 110000, "defaults: eps 1/100000, base 10000");
+    var pl = t_alloc(8); ru_cfg_init(pl, 9, 8, 5, 2, 2, 2, 32, 1);
+    var kinds = ru_cfg_norm_kind(pl) + ru_cfg_pos_kind(pl) + ru_cfg_mlp_kind(pl) + ru_cfg_head_kind(pl);
+    kinds = kinds + ru_cfg_qk_norm(pl) + ru_cfg_attn_gate(pl) + ru_cfg_rope_scaling(pl);
+    assert_eq(kinds, 0, "a plain descriptor reads every kind as 0");
+    return 0;
+}
+
+# 1 when cfg is rejected by ru_cfg_check and by ru_model_fwd, which writes nothing
+fn _rejected(cfg): i64 {
+    var lg = t_alloc(64 * 64);
+    fill_sentinel(lg, 64 * 64);
+    var tk = t_alloc(64);
+    var i = 0;
+    while (i < 64) { store64(tk + i * 8, 0); i = i + 1; }
+    var params = t_alloc(16);
+    if (ru_cfg_check(cfg) != RU_ERR_CFG()) { return 0; }
+    if (ru_model_fwd(cfg, params, tk, lg, 0) != RU_ERR_CFG()) { return 0; }
+    return sentinel_intact(lg, 64 * 64);
+}
+
+# A valid extended descriptor (C 12, nh 2: hd 6) with slot k set to v
+fn _bad(k, v): i64 {
+    var cfg = _xcfg(9, 12, 5, 2, 1, 2, 20, 0, 0, 0);
+    store64(cfg + k * 8, v);
+    return cfg;
+}
+
+fn test_rejects() {
+    test_group("arch: malformed extended slots are rejected, nothing written");
+    var ok = 0;
+    ok = ok + _rejected(_bad(8, 2));            # norm kind
+    ok = ok + _rejected(_bad(9, -1));           # eps N < 0
+    ok = ok + _rejected(_bad(10, 2));           # position kind
+    ok = ok + _rejected(_bad(11, 500000));      # a RoPE base without RoPE
+    ok = ok + _rejected(_bad(12, 1));           # RoPE scaling without RoPE
+    ok = ok + _rejected(_bad(13, 2));           # MLP kind
+    ok = ok + _rejected(_bad(14, -1));          # head kind
+    ok = ok + _rejected(_bad(15, 2));           # QK-norm kind
+    ok = ok + _rejected(_bad(16, 3));           # gate kind
+    ok = ok + _rejected(_bad(17, 1));           # a reserved slot
+    ok = ok + _rejected(_bad(23, 1));           # the last reserved slot
+    ok = ok + _rejected(_bad(7, 353617790464 + 2));   # the marker with attn_bias 2
+    ok = ok + _rejected(_bad(7, 353617790464 + 4));   # near the marker
+    var r = _bad(10, 1);
+    store64(r + 96, 1);
+    ok = ok + _rejected(r);                     # RoPE scaling (reserved)
+    var r2 = _bad(10, 1);
+    store64(r2 + 88, -5);
+    ok = ok + _rejected(r2);                    # a negative RoPE base
+    var odd = _xcfg(9, 12, 5, 4, 2, 2, 20, 0, 0, 1);  # hd 3 under RoPE
+    ok = ok + _rejected(odd);
+    assert_eq(ok, 16, "16 malformed descriptors: RU_ERR_CFG from ru_cfg_check and ru_model_fwd, logits untouched");
+    # the setters refuse a plain descriptor and write nothing past its 64 bytes
+    var p = t_alloc(12);
+    fill_sentinel(p, 12);
+    ru_cfg_init(p, 9, 12, 5, 2, 1, 2, 20, 0);
+    var rc = ru_cfg_set_norm(p, 1, 0) + ru_cfg_set_pos(p, 1, 0, 0) + ru_cfg_set_mlp(p, 1)
+    + ru_cfg_set_head(p, 1) + ru_cfg_set_qk_norm(p, 1) + ru_cfg_set_attn_gate(p, 1);
+    assert_eq(rc, 6 * RU_ERR_CFG(), "every setter returns RU_ERR_CFG on a plain descriptor");
+    assert_eq(sentinel_intact(p + 64, 4), 1, "and writes nothing past byte 64");
+    assert_eq(ru_cfg_set_mlp(0, 1), RU_ERR_CFG(), "a 0 descriptor: RU_ERR_CFG");
+    return 0;
+}
+
+# The full modern block at V 11, C 12, T 5, nh 2 (hd 6), nkv 1 (Ckv 6), NL 2, F 20, with
+# biases, by hand: a base block of 992, biases 36 (the tail at 1028), the QK-norm gains
+# 2 x 6, Wg 144 (at 1040), W3 240 (at 1184), b3 20 (at 1424): 1,444 a block. Under RoPE
+# the embeddings end at V*C = 132; then lnf_g at 3020, lnf_b 3032, the head 3044, 3176 in all.
+fn test_layout() {
+    test_group("arch: the extended layout's offsets");
+    var cfg = _xcfg(11, 12, 5, 2, 1, 2, 20, 1, 31, 1);
+    assert_eq(ru_cfg_check(cfg), 0, "the full modern descriptor is valid");
+    assert_eq(ru_o_qgain(cfg), 1028, "ru_o_qgain: after the biases");
+    assert_eq(ru_o_kgain(cfg), 1034, "ru_o_kgain: hd after it");
+    assert_eq(ru_o_gate(cfg), 1040, "ru_o_gate: after the gains");
+    assert_eq(ru_o_w3(cfg), 1184, "ru_o_w3: after Wg");
+    assert_eq(ru_o_b3(cfg), 1424, "ru_o_b3: after W3");
+    assert_eq(ru_blk_size(cfg), 1444, "ru_blk_size");
+    assert_eq(ru_blk_base(cfg, 1), 132 + 1444, "ru_blk_base: no pos_emb under RoPE");
+    assert_eq(ru_params_count(cfg), 3176, "ru_params_count: with the untied head");
+    var params = 65536;
+    assert_eq(ru_p_posemb(params, cfg), 0, "ru_p_posemb: 0 under RoPE");
+    assert_eq(ru_p_lnfg(params, cfg), params + 3020 * 8, "ru_p_lnfg");
+    assert_eq(ru_p_head(params, cfg), params + 3044 * 8, "ru_p_head: after lnf_b");
+    var pblk = params + ru_blk_base(cfg, 1) * 8;
+    assert_eq(ru_p_gate(cfg, pblk), pblk + 1040 * 8, "ru_p_gate");
+    assert_eq(ru_p_b3(cfg, pblk), pblk + 1424 * 8, "ru_p_b3");
+    var g2 = _xcfg(11, 12, 5, 2, 1, 2, 20, 1, 0, 0);
+    assert_eq(ru_p_qgain(g2, pblk) + ru_p_kgain(g2, pblk) + ru_p_gate(g2, pblk) + ru_p_w3(g2, pblk)
+      + ru_p_b3(g2, pblk), 0, "absent pieces: their pointers are 0");
+    assert_eq(ru_p_head(params, g2), params, "a tied head is tok_emb");
+    # SwiGLU alone, learned positions: pos_emb stays and the tail is W3, b3 only
+    var s = _xcfg(11, 12, 5, 2, 1, 2, 20, 0, 8, 0);
+    assert_eq(ru_o_w3(s), 992, "SwiGLU alone: W3 right after the base block");
+    assert_eq(ru_params_count(s), 192 + 2 * (992 + 260) + 24, "SwiGLU alone: the count");
+    return 0;
+}
+
+# ru_model_fwd vs the naive forward, relative 1e-9 on every logit
+fn _naive_case(cfg, seed, name): i64 {
+    var V = ru_cfg_v(cfg); var T = ru_cfg_t(cfg);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, seed);
+    var tk = _toks(T, V);
+    var lr = t_alloc(T * V); var ln = t_alloc(T * V);
+    assert_eq(ru_model_fwd(cfg, params, tk, lr, 0), 0, name);
+    _naive_model_fwd_m(cfg, params, tk, ln);
+    var bad = 0;
+    var i = 0;
+    while (i < T * V) {
+        if (f64_close_rel(load64(lr + i * 8), load64(ln + i * 8), tol_1e9()) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, name);
+    return 0;
+}
+
+fn test_vs_naive() {
+    test_group("arch: ru_model_fwd ~ the naive forward");
+    _naive_case(_xcfg(9, 8, 5, 2, 2, 2, 24, 0, 1, 0), 51, "RMSNorm alone");
+    _naive_case(_xcfg(9, 8, 6, 2, 2, 2, 24, 0, 0, 1), 52, "RoPE alone");
+    _naive_case(_xcfg(9, 8, 5, 2, 2, 2, 24, 1, 8, 0), 53, "SwiGLU alone, biases");
+    _naive_case(_xcfg(9, 8, 5, 2, 2, 2, 24, 0, 16, 0), 54, "the untied head alone");
+    _naive_case(_xcfg(9, 8, 5, 2, 1, 2, 24, 0, 2, 0), 55, "QK-norm alone, MQA");
+    _naive_case(_xcfg(9, 8, 5, 2, 2, 2, 24, 1, 4, 0), 56, "the gate alone, biases");
+    _naive_case(_xcfg(11, 16, 7, 4, 2, 3, 40, 0, 25, 1), 57, "llama: RMSNorm, RoPE, SwiGLU, untied, GQA, no biases");
+    _naive_case(_xcfg(11, 24, 6, 4, 2, 2, 30, 1, 31, 1), 58, "everything, biases, GQA, hd 6");
+    var e = _xcfg(10, 16, 8, 2, 1, 2, 28, 0, 25, 1);
+    ru_cfg_set_norm(e, 1, 1000000);
+    ru_cfg_set_pos(e, 1, 500000, 0);
+    _naive_case(e, 59, "llama 3's eps 1e-6 and base 500000, MQA");
+    return 0;
+}
+
+# ru_model_fwd on weights repacked from attn11's layout vs attn11's model_forward: bits
+fn _a11_case(V, C, T, nh, nkv, NL, F, bias, mb, pk, seed, name): i64 {
+    var cfg = _xcfg(V, C, T, nh, nkv, NL, F, bias, mb, pk);
+    var np = ru_params_count(cfg);
+    var na = np;
+    if (pk == 1) { na = np + T * C; }
+    var pa = t_alloc(na); fill_det(pa, na, seed);
+    var pr = t_alloc(np);
+    t_copy(pr, pa, V * C);
+    var skip = 0;
+    if (pk == 1) { skip = T * C; }
+    t_copy(pr + V * C * 8, pa + (V * C + skip) * 8, np - V * C);
+    var tk = _toks(T, V);
+    var l0 = t_alloc(T * V); var l1 = t_alloc(T * V);
+    _a11_model_fwd_m(V, C, T, nh, nkv, NL, F, bias, mb, pk, pa, tk, l0);
+    ru_model_fwd(cfg, pr, tk, l1, 0);
+    assert_eq(bits_diff(l0, l1, T * V), 0, name);
+    return 0;
+}
+
+fn test_vs_attn11() {
+    test_group("arch: ru_model_fwd == attn11 1.18.1's model_forward, bit for bit");
+    _a11_case(9, 8, 5, 2, 2, 2, 24, 0, 1, 0, 61, "== attn11: RMSNorm");
+    _a11_case(9, 8, 6, 2, 2, 2, 24, 1, 0, 1, 62, "== attn11: RoPE (attn_fwd's path)");
+    _a11_case(9, 8, 5, 2, 1, 2, 24, 0, 2, 1, 63, "== attn11: QK-norm + RoPE, MQA");
+    _a11_case(9, 8, 5, 2, 2, 2, 24, 1, 4, 0, 64, "== attn11: the gate, biases");
+    _a11_case(9, 8, 5, 2, 2, 2, 24, 1, 8, 0, 65, "== attn11: SwiGLU, biases");
+    _a11_case(9, 8, 5, 2, 2, 2, 24, 0, 16, 0, 66, "== attn11: the untied head");
+    _a11_case(11, 16, 7, 4, 2, 3, 40, 0, 25, 1, 67, "== attn11: llama (RMSNorm, RoPE, SwiGLU, untied), GQA");
+    _a11_case(11, 24, 6, 4, 2, 2, 30, 1, 31, 1, 68, "== attn11: all five and RoPE, biases, hd 6");
+    return 0;
+}
+
+# decode == batch, ru_model_fwd_n_s on dirty scratch == the prefix, ru_model_fwd_s on dirty
+# scratch == ru_model_fwd: bits
+fn _bits_case(cfg, seed, name): i64 {
+    var V = ru_cfg_v(cfg); var T = ru_cfg_t(cfg);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, seed);
+    var tk = _toks(T, V);
+    var l0 = t_alloc(T * V); var p0 = t_alloc(T * V);
+    ru_model_fwd(cfg, params, tk, l0, p0);
+    var ns = ru_model_scratch_count(cfg);
+    var sc = t_alloc(ns); fill_dirty(sc, ns);
+    var l1 = t_alloc(T * V); var p1 = t_alloc(T * V);
+    ru_model_fwd_s(cfg, params, tk, l1, p1, sc);
+    var d = bits_diff(l0, l1, T * V) + bits_diff(p0, p1, T * V);
+    var n = T - 2;
+    fill_dirty(sc, ns);
+    ru_model_fwd_n_s(cfg, params, tk, n, l1, 0, sc);
+    d = d + bits_diff(l0, l1, n * V);
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var nd = ru_decode_scratch_count(cfg);
+    var ds = t_alloc(nd); fill_dirty(ds, nd);
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T) {
+        ru_model_fwd_row_s(cfg, params, load64(tk + pos * 8), pos, kv, row, ds);
+        d = d + bits_diff(row, l0 + pos * V * 8, V);
+        pos = pos + 1;
+    }
+    assert_eq(d, 0, name);
+    return 0;
+}
+
+fn test_bits() {
+    test_group("arch: decode == batch, prefixes, dirty scratch (bits)");
+    _bits_case(_xcfg(9, 8, 6, 2, 1, 2, 24, 1, 31, 1), 71, "all five + RoPE, MQA, biases");
+    _bits_case(_xcfg(11, 16, 7, 4, 2, 3, 40, 0, 25, 1), 72, "llama, GQA");
+    _bits_case(_xcfg(9, 12, 5, 3, 3, 2, 20, 0, 6, 0), 73, "QK-norm + gate, learned positions, hd 4");
+    var e = _xcfg(10, 16, 8, 2, 1, 2, 28, 0, 25, 1);
+    ru_cfg_set_norm(e, 1, 1000000);
+    ru_cfg_set_pos(e, 1, 500000, 0);
+    _bits_case(e, 74, "eps 1e-6, base 500000");
+    # ru_block_fwd's full arena vs the model forward's lean block
+    var cfg = _xcfg(9, 12, 5, 2, 1, 1, 20, 1, 31, 1);
+    var T = 5; var C = 12; var F = 20;
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, 75);
+    var pblk = params + ru_blk_base(cfg, 0) * 8;
+    var xin = t_alloc(T * C); fill_det(xin, T * C, 76);
+    var y0 = t_alloc(T * C); var y1 = t_alloc(T * C);
+    var ar = t_alloc(ru_attn_arena_size(T, C, 2, 1));
+    ru_block_fwd(cfg, pblk, xin, y0, t_alloc(T * C), t_alloc(T * C), t_alloc(T * C), t_alloc(T * C),
+      t_alloc(T * F), t_alloc(T * F), t_alloc(T), t_alloc(T), t_alloc(T), t_alloc(T), ar);
+    _ru_block_rows(cfg, pblk, xin, y1, t_alloc(T * C), t_alloc(T * C), t_alloc(T * C), t_alloc(T * C),
+      t_alloc(T * F), t_alloc(T * F), t_alloc(T), t_alloc(T), t_alloc(T), t_alloc(T),
+      t_alloc(_ru_lean_arena_c(T, C, 2, 1)), T, 1);
+    assert_eq(bits_diff(y0, y1, T * C), 0, "ru_block_fwd (full arena) == the lean block, all five + RoPE");
+    var pc = _ru_at_Pc(ar, T, C, 6);
+    assert_eq(load64(pc), f64_from(1), "and its Pc holds the probabilities (row 0 attends itself alone)");
+    return 0;
+}
+
+# runs the suite; the exit code is the failure count
+fn main(): i64 {
+    alloc_init();
+    test_defaults();
+    test_rejects();
+    test_layout();
+    test_vs_naive();
+    test_vs_attn11();
+    test_bits();
+    return assert_summary();
+}
+
+var rc = main();
+syscall(SYS_EXIT, rc);

@@ -5,7 +5,7 @@ include "lib/assert.cyr"
 
 # rupantara_version() packs VERSION as major*10000 + minor*100 + patch
 fn test_version() {
-    assert_eq(rupantara_version(), 602, "version 0.6.2 packs to 602");
+    assert_eq(rupantara_version(), 700, "version 0.7.0 packs to 700");
     return 0;
 }
 

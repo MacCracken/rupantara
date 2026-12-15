@@ -13,7 +13,12 @@ fn _ru_eps_ln(): i64 { return f64_div(f64_from(1), f64_from(100000)); }   # 1e-5
 # Two passes (mean, then the centred variance), each a sequential sum in index order.
 # A leaf kernel: buffers and dims are the caller's (C >= 1; y may alias x).
 fn ru_ln_fwd(x, gamma, beta, y, mean, rstd, M, C): i64 {
-    var eps = _ru_eps_ln();
+    return _ru_ln_rows(x, gamma, beta, y, mean, rstd, M, C, _ru_eps_ln());
+}
+
+# ru_ln_fwd's loop at a given eps (f64). The model entries run it at the descriptor's
+# eps (0.7.x); at _ru_eps_ln() it is ru_ln_fwd, bit for bit.
+fn _ru_ln_rows(x, gamma, beta, y, mean, rstd, M, C, eps): i64 {
     var invC = f64_div(f64_from(1), f64_from(C));
     var m = 0;
     while (m < M) {

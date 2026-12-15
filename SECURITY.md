@@ -30,6 +30,12 @@ ids and the decode positions.
   negative code and writes nothing. The validated entries are `ru_model_fwd`,
   `ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_row`,
   `ru_model_fwd_row_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
+- **The extended descriptor (0.7.x).** rupantara reads only the 64 bytes of a plain
+  descriptor. It reads 192 bytes (`ru_cfg_slots()` i64) only when slot 7 carries the
+  extended marker, which only `ru_cfg_init_ext` writes. The marker is a large magic
+  value, so a malformed attn_bias (2–6, or any small value) is still rejected without a
+  read past byte 64. The setters refuse a plain descriptor and write nothing. A caller
+  who writes the marker into a 64-byte buffer by hand breaks this contract.
 - **Caller's contract.** The leaf kernels (`ru_ln_fwd`, `ru_attn_core_fwd`,
   `ru_head_fwd_row`, …) take dims and buffers on trust and check nothing, as
   rosnet's do. Each buffer must hold what `docs/api.md` says for its dims. A

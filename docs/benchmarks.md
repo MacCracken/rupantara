@@ -174,3 +174,21 @@ alone over the same rows:
 - **RoPE costs one binary powering per (pair, row)**, about 6 µs a row here,
   against 3 linear projections of the same row that each cost far more.
 - **SwiGLU and the gate are their `linear_fwd` calls:** 3 matmuls and 1.
+
+## 0.7.0: the llama-class block (2026-12-15, Ryzen 7 5800H)
+
+The bench model's dims (V = 1024, C = 256, T = 64, 4 heads, 2 layers) under an
+extended descriptor, one `make bench` run:
+
+| Benchmark | GPT-2 block (nkv 4, F 1024, biases) | llama-class (nkv 2, F 704, no biases) |
+|---|---:|---:|
+| forward on caller scratch (`ru_model_fwd_s`) | 63.8 ms | 53.5 ms |
+| one decode step at pos = 63 (`ru_model_fwd_row_s`) | 1.14 ms | 0.96 ms |
+
+- **The llama-class block is RMSNorm, RoPE, SwiGLU and an untied head, with GQA.**
+  SwiGLU at F = 704 holds about the GELU MLP's parameters in three matrices.
+- **It is faster.** Two likely reasons, not measured apart: GQA halves the K/V
+  projections, and SiLU's `exp` costs less than GELU's `tanh`.
+- **The GPT-2 rows read 5–8% slower than in the 0.6.2 run, kernels included.**
+  0.7.0 adds a handful of descriptor reads per block to the GPT-2 path and
+  changes no arithmetic, so that is host drift between sessions.

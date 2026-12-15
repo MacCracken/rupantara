@@ -28,8 +28,9 @@ fn ru_mlp_fwd(x, Wfc, bfc, Wproj, bproj, fc, gg, y, M, C, F): i64 {
 # fc / up / h are caller scratch (M*F f64 each), the values attn11's backward reads. The
 # biases b1, b3 and b2 may be 0: llama has none, attn11 keeps them. F is the checkpoint's
 # hidden width (llama 3 8B: 14336), not attn11's floor(8C/3). A leaf kernel: buffers and
-# dims are trusted; y must not overlap fc, up or h. Row-wise, so M = 1 is the
-# cached-decode form, bit-identical to the batch row.
+# dims are trusted; y must not overlap fc, up or h. h may alias fc or up: each element
+# is read before it is written (the model entries write h over fc). Row-wise, so M = 1
+# is the cached-decode form, bit-identical to the batch row.
 fn ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F): i64 {
     linear_fwd(x, W1, b1, fc, M, C, F);
     linear_fwd(x, W3, b3, up, M, C, F);

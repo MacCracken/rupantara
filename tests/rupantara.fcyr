@@ -21,8 +21,15 @@
 #      position (and one random row alone at base 10000 or 500000 == its batch row),
 #      ru_swiglu_fwd with biases or without, ru_attn_gate_fwd
 #   P9 ru_softmax_fwd (f64v_scale normalize, 0.6.2) == the 0.6.1 loop, bit for bit
-# P8 and P9 draw from their own splitmix64 stream, so P1-P7 see exactly the inputs they
-# saw in 0.6.1.
+#   P10 an extended descriptor (0.7.x) with random pieces (RMSNorm, RoPE, SwiGLU, the
+#      untied head, QK-norm, the gate), eps and base: the model forward on dirty scratch,
+#      a cached decode and a random-length prefix == ru_model_fwd, bit for bit; the naive
+#      forward within 1e-9 (bounded params); and at attn11's eps and base, attn11
+#      1.18.1's model_forward over the same weights repacked, bit for bit
+#   P11 one malformed extended slot: rejected by ru_cfg_check and the decode step, with
+#      the KV cache and the logits untouched
+# P8 and P9 draw from their own splitmix64 stream, and P10 and P11 from a third, so P1-P7
+# see exactly the inputs they saw in 0.6.1, and P8-P9 those of 0.6.2.
 # 20,000 rounds; the bump heap is rewound each round (alloc_reset), so memory stays
 # flat. Seeded (splitmix64), so a failure reproduces exactly; the failing round and the
 # property are printed. Exit 0 = every property held in every round.
@@ -266,6 +273,112 @@ fn fz_modern(round): i64 {
     return 0;
 }
 
+# P10 and P11's stream (seed 0x5EED00000700), swapped in and out around them
+var _fz_rng3 = 0x5EED00000700;
+
+# P10 and P11 on one random extended descriptor: nh 1..4, nkv nh or 1, an even hd 2..8
+# under RoPE (1..8 without), T 1..8, V 1..20, NL 0..2, F 1..32, biases on or off, attn11's
+# flag bits mb at random, eps 1e-5 or 1e-6, base 10000 or 500000
+fn fz_arch(round): i64 {
+    var saved = _cm_rng;
+    _cm_rng = _fz_rng3;
+    var nh = 1 + rng_below(4);
+    var nkv = nh;
+    if (rng_below(2) == 0) { nkv = 1; }
+    var pk = rng_below(2);
+    var hd = 1 + rng_below(8);
+    if (pk == 1) { hd = 2 * (1 + rng_below(4)); }
+    var C = nh * hd;
+    var T = 1 + rng_below(8);
+    var V = 1 + rng_below(20);
+    var NL = rng_below(3);
+    var F = 1 + rng_below(32);
+    var bias = rng_below(2);
+    var mb = rng_below(32);
+    var einv = 0;
+    if (rng_below(3) == 0) { einv = 1000000; }
+    var base = 0;
+    if (pk == 1 && rng_below(3) == 0) { base = 500000; }
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, bias);
+    ru_cfg_set_norm(cfg, mb & 1, einv);
+    ru_cfg_set_pos(cfg, pk, base, 0);
+    ru_cfg_set_mlp(cfg, (mb >> 3) & 1);
+    ru_cfg_set_head(cfg, (mb >> 4) & 1);
+    ru_cfg_set_qk_norm(cfg, (mb >> 1) & 1);
+    ru_cfg_set_attn_gate(cfg, (mb >> 2) & 1);
+    fz_check(ru_cfg_check(cfg) == 0, round, "P10 a generated extended config was rejected");
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_rng(params, np);
+    var tok = fz_tokens(cfg);
+    var l0 = t_alloc(T * V); var p0 = t_alloc(T * V);
+    var l1 = t_alloc(T * V); var p1 = t_alloc(T * V);
+    ru_model_fwd(cfg, params, tok, l0, p0);
+    var ns = ru_model_scratch_count(cfg);
+    var sc = t_alloc(ns); fill_dirty(sc, ns);
+    ru_model_fwd_s(cfg, params, tok, l1, p1, sc);
+    var d = bits_diff(l0, l1, T * V) + bits_diff(p0, p1, T * V);
+    var n = 1 + rng_below(T);
+    fill_dirty(sc, ns);
+    ru_model_fwd_n_s(cfg, params, tok, n, l1, 0, sc);
+    d = d + bits_diff(l0, l1, n * V);
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var nds = ru_decode_scratch_count(cfg);
+    var ds = t_alloc(nds); fill_dirty(ds, nds);
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T) {
+        ru_model_fwd_row_s(cfg, params, load64(tok + pos * 8), pos, kv, row, ds);
+        d = d + bits_diff(row, l0 + pos * V * 8, V);
+        pos = pos + 1;
+    }
+    fz_check(d == 0, round, "P10 dirty scratch, a prefix or a decode row != ru_model_fwd");
+    # bounded params: the naive forward, and attn11's model_forward at its eps and base
+    fill_det(params, np, round);
+    ru_model_fwd(cfg, params, tok, l0, 0);
+    _naive_model_fwd_m(cfg, params, tok, l1);
+    var bad = 0;
+    var i = 0;
+    while (i < T * V) {
+        if (f64_close_rel(load64(l0 + i * 8), load64(l1 + i * 8), tol_1e9()) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    fz_check(bad == 0, round, "P10 ru_model_fwd differs from the naive forward past 1e-9");
+    if (einv == 0 && base == 0) {
+        var skip = 0;
+        if (pk == 1) { skip = T * C; }
+        var pa = t_alloc(np + skip); fill_det(pa, np + skip, round + 7);
+        t_copy(params, pa, V * C);
+        t_copy(params + V * C * 8, pa + (V * C + skip) * 8, np - V * C);
+        _a11_model_fwd_m(V, C, T, nh, nkv, NL, F, bias, mb, pk, pa, tok, l1);
+        ru_model_fwd(cfg, params, tok, l0, 0);
+        fz_check(bits_diff(l0, l1, T * V) == 0, round, "P10 ru_model_fwd != attn11's model_forward");
+    }
+    # P11: one malformed slot (the KV cache sized while the descriptor is still valid)
+    var nkvc = ru_decode_kv_count(cfg);
+    var k = 8 + rng_below(16);
+    var v = 2 + rng_below(5);
+    if (k == 9) { v = -1 - rng_below(5); }
+    if (k == 11) {
+        v = 1 + rng_below(1000);
+        if (pk == 1) { v = -1 - rng_below(5); }
+    }
+    if (k == 12) { v = 1 + rng_below(5); }
+    if (k >= 17) { v = 1 + rng_below(1000); }
+    if (rng_below(8) == 0) { k = 7; v = 353617790464 + 2 * (1 + rng_below(4)); }
+    store64(cfg + k * 8, v);
+    fill_sentinel(kv, nkvc);
+    fill_sentinel(row, V);
+    fz_check(ru_cfg_check(cfg) == RU_ERR_CFG(), round, "P11 a malformed extended slot was accepted");
+    fz_check(ru_model_fwd_row(cfg, params, 0, 0, kv, row) == RU_ERR_CFG(), round,
+      "P11 the decode step ran a malformed extended descriptor");
+    fz_check(sentinel_intact(kv, nkvc) + sentinel_intact(row, V) == 2, round,
+      "P11 a rejected call wrote an output");
+    _fz_rng3 = _cm_rng;
+    _cm_rng = saved;
+    return 0;
+}
+
 # P5: one malformed field / token / position per round; nothing may be written
 fn fz_reject(round): i64 {
     var cfg = fz_cfg();
@@ -322,7 +435,7 @@ fn fz_reject(round): i64 {
     return 0;
 }
 
-# every round runs P1-P9; the exit code is 1 when any property failed
+# every round runs P1-P11; the exit code is 1 when any property failed
 fn main(): i64 {
     alloc_init();
     var seed = 0x5EED00000502;
@@ -335,11 +448,12 @@ fn main(): i64 {
         fz_core(r);
         fz_reject(r);
         fz_modern(r);
+        fz_arch(r);
         r = r + 1;
     }
     _say("rupantara fuzz: ");
     fmt_int(rounds);
-    _say(" rounds x 9 properties, seeds 0x5EED00000502 / 0x5EED00000602, failures: ");
+    _say(" rounds x 11 properties, seeds 0x5EED00000502 / 0602 / 0700, failures: ");
     fmt_int(_fz_fail);
     _say(_nl);
     if (_fz_fail != 0) { return 1; }

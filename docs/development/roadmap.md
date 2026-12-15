@@ -7,7 +7,7 @@
 > training, not tensors, not the importer. Pre-1.0: surface may move, no freeze
 > until v1.0.
 
-## Where it stands (0.6.2)
+## Where it stands (0.7.0)
 
 The GPT-2-shaped forward and KV-cache decode are done. That covers MHA/GQA/MQA
 attention, the GELU MLP, LayerNorm, learned positions and the weight-tied head.
@@ -36,6 +36,10 @@ through it.
 - the softmax is 5.6% faster, bit for bit.
 
 Every existing output keeps its bits.
+
+0.7.0 shipped the two 0.7.x items behind the filed issues: the extensible
+config, which lets the model entries run the llama-class block, and public names
+for the layout helpers.
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 
@@ -86,45 +90,38 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
 
 **Goal:** make every decision that would be expensive to change after 1.0.
 
-- **An extensible config.** The descriptor is a fixed `i64[8]`, and anukūlana
-  allocates exactly 64 bytes for it. The modern block needs fields, as the
-  attn11 filing lists them
-  ([`issues/2026-12-12-attn11-modern-block-forward-leaves.md`](issues/2026-12-12-attn11-modern-block-forward-leaves.md)).
-  Its leaves landed in 0.6.2 and take these values as arguments today.
-  - **The fields to reserve, 0 meaning the GPT-2 default:**
-    - the norm kind and its eps (1e-5 and 1e-6 are both common);
-    - the position kind (`pos_kind = 1` is RoPE), the RoPE base (10000 or
-      500000), and a slot for llama 3.1's frequency scaling;
-    - the MLP kind (F is already a field);
-    - the untied head;
-    - QK-norm, and its form if both Qwen3's (per head) and OLMo 2's (full
-      projection) are wanted;
-    - the attention gate.
-  - **Decide the biases:** keep zeroed slots for RMSNorm's beta and the SwiGLU
-    biases, as attn11 does, or drop them from the layout. Record it, with the
-    layout of the new parameters. attn11 appends them (`_o_tail`, then the head
-    after `lnf_b`), and matching its offsets keeps the parity gate simple.
-  - **anukūlana's constraints**
+- **✅ An extensible config** (0.7.0,
+  [ADR 0005](../adr/0005-extensible-config-descriptor.md), Accepted). The fields
+  the modern block needs, from attn11's filing
+  ([`issues/2026-12-12-attn11-modern-block-forward-leaves.md`](issues/2026-12-12-attn11-modern-block-forward-leaves.md)),
+  have a home.
+  - **The form:** the 8-slot descriptor is unchanged. An opt-in 24-slot form
+    (`ru_cfg_slots()`, `ru_cfg_init_ext` and six setters) is marked by a value
+    added into slot 7. Its slots 8–16 hold the norm kind and eps, the position
+    kind, RoPE base and a reserved scaling slot, the MLP kind, the head kind,
+    QK-norm and the gate. Slots 17–23 are reserved. Every 0 is the GPT-2
+    default.
+  - **anukūlana's constraints hold**
     ([`issues/2026-11-09-anukulana-uses-29-layout-helpers.md`](issues/2026-11-09-anukulana-uses-29-layout-helpers.md)):
-    - slots 0–7 keep their meaning: anukūlana stores them in every checkpoint;
-    - its frozen 1.x API takes a caller-allocated 64-byte `cfg`, so a larger
-      required descriptor is a 2.0 change for it. Prefer an additive path: new
-      slots that default when absent, or a separate extension block.
-      `ru_cfg_slots()` sizes any larger form.
-  - Migrate the consumers in the same release.
-- **Public names for the layout helpers.** anukūlana uses **29** underscore
-  helpers as the layout API, listed in
-  [`issues/2026-11-09-anukulana-uses-29-layout-helpers.md`](issues/2026-11-09-anukulana-uses-29-layout-helpers.md)
-  and in `docs/api.md`:
-  - 8 config readers (`_cfg_*`);
-  - 13 block offsets (`_ru_blk_base` and `_ru_o_*`);
-  - 4 model pointers (`_p_*`);
-  - 4 bias pointers (`_b?`).
-
-  `tests/tcyr/layout.tcyr` pins all 29 by name and value. Either freeze them as
-  they are, or give them public names and keep the underscore names as aliases
-  through 1.x. anukūlana moves to the public names in the release that adopts
-  them.
+    slots 0–7 keep their meaning, a 64-byte `cfg` is never read past, and every
+    value survives f64.
+  - **The biases are kept:** RMSNorm's beta slots and the SwiGLU biases stay, as
+    in attn11. The new parameters are appended as attn11 appends them. One
+    difference: **RoPE drops `pos_emb`**, which attn11 keeps unread. The parity
+    test repacks around it.
+  - **The model entries run the modern block,** with decode bit-identical to
+    batch. `tests/tcyr/arch.tcyr` holds them to attn11 1.18.1's `model_forward`
+    over the same weights, bit for bit.
+  - **Consumers:** additive, so nothing needs to migrate. anukūlana's llama
+    import (its 1.8.x) is the first user. **⚠ Cross-repo:** attn11's parity test
+    gains modern configs when it re-folds.
+- **✅ Public names for the layout helpers** (0.7.0,
+  [ADR 0006](../adr/0006-public-layout-names.md), Accepted). Every helper has a
+  public name: `ru_cfg_*`, `ru_o_*`, `ru_blk_base`, `ru_blk_size` and
+  `ru_p_*`. The 35 underscore names of 0.6, including anukūlana's 29, are aliases
+  kept through 1.x. `tests/tcyr/layout.tcyr` holds each pair equal.
+  **⚠ Cross-repo, anukūlana:** move to the public names in the release that
+  adopts 0.7.x.
 - **The allocating entries.** `ru_model_fwd` and `ru_model_fwd_row` allocate
   on every call from an allocator that never frees. Keep them as a documented
   convenience, or deprecate them in favour of the `_s` entries.
@@ -137,7 +134,10 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
   - across targets (aarch64's fused FMLA);
   - who re-blesses the golden gate, and when.
 - **Acceptance:** each decision is recorded (an ADR or `docs/api.md`) and the
-  consumers are migrated.
+  consumers are migrated. The two ADRs above are Accepted.
+
+**Remaining in 0.7.x:** the allocating entries, the GPU path and the
+reproducibility promise.
 
 ## 0.8.x — freeze candidate
 
@@ -175,14 +175,15 @@ on the 1.0 surface. Each gets its own ADR if it touches the bit contract.
 
 The demand exists. anukūlana's llama import (its 1.8.x) needs the modern block,
 and attn11 1.18.1 has all of it. **The leaves landed in 0.6.2**, ported from
-attn11 bit for bit (ADR 0004): `ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd` and
-`ru_attn_gate_fwd`. QK-norm is `ru_rms_fwd` over head rows, and the untied head
-is `ru_head_fwd` given the head matrix. What remains builds on the extensible
-config from 0.7.x:
+attn11 bit for bit (ADR 0004). **The model entries run them in 0.7.0:** an extended descriptor selects RMSNorm, RoPE, SwiGLU, the untied
+head, QK-norm and the gate. Decode equals batch, and the forward equals attn11's
+`model_forward`, bit for bit. What remains:
 
-- **Model entries that select them from the descriptor**, each with its
-  single-row decode form, bit-identical to the batch forward. RoPE enters
-  `ru_attn_fwd` as `pos_kind = 1`, which it rejects today.
+- **`ru_attn_fwd` with `pos_kind = 1`.** It still rejects it, because the
+  standalone entry has no base argument. The model entries take RoPE from the
+  descriptor.
+- **RoPE scaling** (llama 3.1's), on its reserved slot, and OLMo 2's QK-norm
+  form, on its reserved value.
 - **⚠ Cross-repo, attn11:** re-fold `rms_fwd`, `rope_apply_fwd`, `swiglu_fwd`
   and the gate onto the leaves, with its whole forward bit-identical with each
   flag on, and its gradient checks green in one binary.
