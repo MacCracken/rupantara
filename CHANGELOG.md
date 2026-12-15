@@ -6,6 +6,121 @@ surface is still moving, no API freeze until v1.0).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-15
+
+Repairs the four filed issues in `docs/development/issues/`. Everything is additive: every
+existing output keeps its bits on x86_64 and aarch64. The golden gate's re-bless only
+appended lines.
+
+### Added
+
+- **The modern-block forward leaves, ported from attn11 1.18.1** (attn11's filed request,
+  `issues/2026-12-12-attn11-modern-block-forward-leaves.md`; the decision is
+  [ADR 0004](docs/adr/0004-modern-block-leaves.md)). Each is attn11's arithmetic
+  verbatim, so attn11 can re-fold onto it under its parity test.
+  - **`ru_rms_fwd(x, gamma, y, rstd, M, C, eps)`**, RMSNorm. eps is an argument, because
+    checkpoints use 1e-5 or 1e-6. `ru_rms_eps()` gives attn11's 1e-5. `rstd` may be 0.
+    **QK-norm** is this kernel over head rows: `(T*nh, hd)`, one gain shared by every
+    head, attn11's (and Qwen3's) form.
+  - **`ru_rope_fwd(X, rows, pos0, width, nh, base)`**, RoPE, in place, in a new module
+    `src/rope.cyr`.
+    - It rotates the interleaved pairs `(2k, 2k+1)`: Meta's form and attn11's. A Hugging
+      Face checkpoint's Wq and Wk need their rows permuted to match.
+    - The base is an argument, because llama 3 uses 500000. `ru_rope_base()` gives
+      attn11's 10000.
+    - It keeps attn11's portable trig (a Maclaurin series, then binary powering). The
+      rotation's bits are therefore the same on x86_64 and aarch64, and a single decode
+      row at `pos0 = pos` equals row `pos` of a batch call.
+  - **`ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)`**, the SwiGLU
+    MLP. Any bias may be 0 (llama has none). F is the checkpoint's width.
+  - **`ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C)`**, the attention output gate:
+    `concat *= sigmoid(x Wg)` before Wo. `cpre`, when not 0, keeps the ungated values
+    for a backward.
+  - **`ru_sigmoid_fwd(x, y, n)`**, attn11's two-branch stable sigmoid, which the gate
+    and SwiGLU's silu run.
+  - **The untied head needs no new kernel:** `ru_head_fwd` / `ru_head_fwd_row` take the
+    head matrix as an argument. That is now documented and tested.
+  - **Leaves only.** No model entry selects them, and `ru_attn_fwd` still rejects
+    `pos_kind = 1`. The descriptor fields that would select them are the 0.7.x
+    extensible-config decision. `roadmap.md` now lists those fields, from the issue.
+
+### Changed
+
+- **`ru_softmax_fwd` is 5.6% faster, bit for bit**
+  (`issues/2026-11-09-anukulana-softmax-exp-cost.md`).
+  - **The change:** the normalize pass runs one `f64v_scale` over the even prefix, then
+    the odd last element alone. A multiply rounds once either way, so every bit is
+    unchanged. That is checked against the 0.6.1 loop, on both targets.
+  - **Measured** at 8 × 50,257, anukūlana's head-adapter rows, in one process: 9.06 →
+    8.56 ms, the medians of 5 alternating pairs.
+  - **The `exp` builtin stays.** It is about 5.5 ms of those 8.56. A faster or portable
+    `exp` changes bits, so it waits for a parity decision with attn11. The likely source
+    is ganita's proposed correctly rounded tier, now a backlog item in `roadmap.md`.
+
+### Tests
+
+- **`layout`, a new suite (35 assertions):** the layout contract anukūlana builds on
+  (`issues/2026-11-09-anukulana-uses-29-layout-helpers.md`).
+  - It calls each of the 29 underscore helpers anukūlana uses by name, so a rename
+    fails the build.
+  - It holds every offset and pointer to a value worked out by hand from the documented
+    layout.
+  - It checks that `ru_cfg_init` writes slots 0–7 in order and nothing past byte 64.
+- **`modern`, a new suite (30 assertions):** each new leaf bit-identical to attn11
+  1.18.1's own code, which `tests/reference.cyr` carries verbatim as `_a11_*`.
+  - **Cases:** QK-norm's head-row form, both bias forms of SwiGLU, the gate with and
+    without `cpre`, and odd and long RoPE positions.
+  - **Without an attn11 oracle:**
+    - every single-row form equals its batch row;
+    - RoPE at base 500000 matches the series to `t⁵`;
+    - a rotation keeps each pair's length;
+    - RMSNorm reads its eps;
+    - the untied head reads its matrix.
+  - **Mutants:** six (a RoPE position or base, RMSNorm's divide, the gate's index and
+    `cpre`, the sigmoid branch) were each killed.
+- **`reference` +2:** `ru_softmax_fwd` equals the 0.6.1 loop
+  (`_ref061_softmax_fwd`, verbatim), bit for bit. It is checked at V = 1 to 9, at GPT-2's
+  vocabulary, and in place.
+- **The golden gate gains three cases** (`@modern c12-hd6-mqa`, `@modern c16-hd4-gqa`,
+  `@sigmoid sweep`): 13,686 values per target in 23 cases.
+  - **Append-only:** the first 11,572 lines of both files are byte-identical to 0.6.1's.
+  - **Across targets:** RMSNorm and RoPE are bit-identical on x86_64 and aarch64, at
+    positions up to 131,071 too. SwiGLU and the gate differ through `linear_fwd`'s fused
+    FMLA, as the GELU MLP does, and the sigmoid by at most 2 ulp through `exp`.
+- **Fuzz P8 and P9:** the modern leaves against attn11's code, and the softmax against
+  the 0.6.1 loop, on random shapes and values.
+  - They draw from their own seeded stream, so P1–P7 see exactly their 0.6.1 inputs.
+  - 20,000 rounds × 9 properties, 0 failures.
+- **Bench:** five rows.
+  - `ru_softmax_fwd 8x50257`, so consumers can size a step at GPT-2's vocabulary;
+  - `ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd` and `ru_attn_gate_fwd` at GPT-2-class
+    widths.
+
+### Docs
+
+- **The filed issues are repaired** and each records its resolution.
+  - **The layout helpers:**
+    - `roadmap.md` counts 29, not 22, and links the list;
+    - `docs/api.md` marks the 29 as the consumer set;
+    - the extensible-config item now carries anukūlana's constraints: slots 0–7 keep
+      their meaning, and the 64-byte `cfg` means growth must be additive.
+  - **The softmax `exp` cost** is recorded in `docs/benchmarks.md`. The faster-`exp`
+    option is a backlog item, gated on attn11.
+  - **The modern block:** the leaves landed (above). The descriptor fields are on the
+    0.7.x item. attn11's re-fold and anukūlana's llama import are cross-repo.
+  - **The GELU-tanh issue** was resolved in 0.6.1. Its status is unchanged.
+- **ADR 0004** records the leaf decision: attn11's forms, eps and base as arguments,
+  interleaved RoPE, and leaves before the descriptor.
+- **The 0.6.x consumer items are done.**
+  - Both consumers moved to 0.6.1: attn11 1.15.3 and anukūlana 1.5.1.
+  - attn11 trains on `ru_gelu_fwd_t`: its step is 14.2% faster, with 21 run artifacts
+    byte-identical.
+  - anukūlana imports at the full context and runs `ru_model_fwd_n`, so the run-length repack is
+    gone.
+  - anukūlana's nine real-checkpoint gates pass on the staged GPT-2 through 0.6.1. The fidelity
+    gate's worst maxrel is 1.049e-6, unchanged since its 1.3.0.
+- **`roadmap.md` marks 0.6.x complete** and `state.md` records it. Next is 0.7.x.
+
 ## [0.6.1] - 2026-11-09
 
 attn11's filed proposal: GELU that also hands out its tanh. It is additive;

@@ -1,0 +1,94 @@
+# tests/tcyr/layout.tcyr — the layout contract anukūlana builds on (0.6.2). anukūlana
+# packs imported checkpoints through 29 of rupantara's underscore helpers and stores the
+# config descriptor's 8 slots in every checkpoint, in order, in a caller-allocated 64 bytes
+# (docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md). This suite
+# calls each of the 29 by name, so a rename fails the build, and holds every offset to a
+# value worked out by hand from the layout in docs/api.md, so a moved field fails here.
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/common.cyr"     # fill_sentinel, SENTINEL
+
+# ru_cfg_init writes slots 0..7 in the documented order and nothing past 64 bytes; each of
+# the 8 config readers anukūlana calls reads its own slot.
+fn test_cfg_slots() {
+    test_group("layout: the config descriptor is 8 slots in 64 bytes");
+    var cfg = alloc(12 * 8);
+    fill_sentinel(cfg, 12);
+    ru_cfg_init(cfg, 11, 12, 5, 4, 2, 3, 40, 1);
+    var want = alloc(8 * 8);
+    store64(want, 11); store64(want + 8, 12); store64(want + 16, 5); store64(want + 24, 4);
+    store64(want + 32, 2); store64(want + 40, 3); store64(want + 48, 40); store64(want + 56, 1);
+    assert_eq(bits_diff(cfg, want, 8), 0, "slots 0..7: V C T nh nkv NL F attn_bias");
+    assert_eq(sentinel_intact(cfg + 64, 4), 1, "nothing written past byte 64");
+    assert_eq(_cfg_V(cfg), 11, "_cfg_V is slot 0");
+    assert_eq(_cfg_C(cfg), 12, "_cfg_C is slot 1");
+    assert_eq(_cfg_T(cfg), 5, "_cfg_T is slot 2");
+    assert_eq(_cfg_nh(cfg), 4, "_cfg_nh is slot 3");
+    assert_eq(_cfg_nkv(cfg), 2, "_cfg_nkv is slot 4");
+    assert_eq(_cfg_NL(cfg), 3, "_cfg_NL is slot 5");
+    assert_eq(_cfg_F(cfg), 40, "_cfg_F is slot 6");
+    assert_eq(_cfg_bias(cfg), 1, "_cfg_bias is slot 7");
+    return 0;
+}
+
+# The 13 block offsets at V 11, C 12, T 5, nh 4, nkv 2 (Ckv 6), NL 3, F 40, with biases.
+# By hand: ln1 2C = 24, Wq C*C = 144, Wk and Wv C*Ckv = 72 each, Wo 144, ln2 24,
+# Wfc C*F = 480, bfc F = 40, Wproj F*C = 480, bproj C = 12: a base block of 1,492, then
+# bq 12, bk 6, bv 6, bo 12, so 1,528 a block. The embeddings end at V*C + T*C = 192.
+fn test_block_offsets() {
+    test_group("layout: the block offsets anukūlana's packs use");
+    var cfg = alloc(64);
+    ru_cfg_init(cfg, 11, 12, 5, 4, 2, 3, 40, 1);
+    assert_eq(_ru_o_ln1g(cfg), 0, "_ru_o_ln1g");
+    assert_eq(_ru_o_ln1b(cfg), 12, "_ru_o_ln1b");
+    assert_eq(_ru_o_Wq(cfg), 24, "_ru_o_Wq");
+    assert_eq(_ru_o_Wk(cfg), 168, "_ru_o_Wk");
+    assert_eq(_ru_o_Wv(cfg), 240, "_ru_o_Wv");
+    assert_eq(_ru_o_Wo(cfg), 312, "_ru_o_Wo");
+    assert_eq(_ru_o_ln2g(cfg), 456, "_ru_o_ln2g");
+    assert_eq(_ru_o_ln2b(cfg), 468, "_ru_o_ln2b");
+    assert_eq(_ru_o_Wfc(cfg), 480, "_ru_o_Wfc");
+    assert_eq(_ru_o_bfc(cfg), 960, "_ru_o_bfc");
+    assert_eq(_ru_o_Wproj(cfg), 1000, "_ru_o_Wproj");
+    assert_eq(_ru_o_bproj(cfg), 1480, "_ru_o_bproj");
+    assert_eq(_ru_blk_base(cfg, 0), 192, "_ru_blk_base block 0");
+    assert_eq(_ru_blk_base(cfg, 2), 192 + 2 * 1528, "_ru_blk_base block 2");
+    assert_eq(ru_params_count(cfg), 192 + 3 * 1528 + 24, "the packed count ends at lnf_b");
+    return 0;
+}
+
+# The 4 whole-model pointers and the 4 bias pointers, as byte addresses; with
+# attn_bias == 0 the bias pointers are 0.
+fn test_pointers() {
+    test_group("layout: the parameter and bias pointers");
+    var cfg = alloc(64);
+    ru_cfg_init(cfg, 11, 12, 5, 4, 2, 3, 40, 1);
+    var params = 65536;            # an address is all the helpers compute with
+    assert_eq(_p_tokemb(params), params, "_p_tokemb: the buffer's start");
+    assert_eq(_p_posemb(params, cfg), params + 132 * 8, "_p_posemb: after V*C");
+    assert_eq(_p_lnfg(params, cfg), params + (192 + 3 * 1528) * 8, "_p_lnfg: after the last block");
+    assert_eq(_p_lnfb(params, cfg), params + (192 + 3 * 1528 + 12) * 8, "_p_lnfb: C after lnf_g");
+    var pblk = params + _ru_blk_base(cfg, 1) * 8;
+    assert_eq(_bq(cfg, pblk), pblk + 1492 * 8, "_bq: after the base block");
+    assert_eq(_bk(cfg, pblk), pblk + 1504 * 8, "_bk: C after bq");
+    assert_eq(_bv(cfg, pblk), pblk + 1510 * 8, "_bv: Ckv after bk");
+    assert_eq(_bo(cfg, pblk), pblk + 1516 * 8, "_bo: Ckv after bv");
+    var nob = alloc(64);
+    ru_cfg_init(nob, 11, 12, 5, 4, 2, 3, 40, 0);
+    var q = params + _ru_blk_base(nob, 1) * 8;
+    assert_eq(_bq(nob, q) + _bk(nob, q) + _bv(nob, q) + _bo(nob, q), 0, "no biases: all four 0");
+    assert_eq(_ru_blk_base(nob, 1), 192 + 1492, "no biases: a block is the base block");
+    return 0;
+}
+
+# runs the suite; the exit code is the failure count
+fn main(): i64 {
+    alloc_init();
+    test_cfg_slots();
+    test_block_offsets();
+    test_pointers();
+    return assert_summary();
+}
+
+var rc = main();
+syscall(SYS_EXIT, rc);

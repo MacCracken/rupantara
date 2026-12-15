@@ -1,7 +1,7 @@
 [package]
 name = "rupantara"
 version = "${file:VERSION}"
-description = "rupantara (रूपान्तर — transformation / metamorphosis) — sovereign transformer FORWARD blocks (causal MHA/GQA/MQA attention / GELU MLP / LayerNorm / pre-norm block / learned positional embeddings / weight-tied LM head / KV-cache decode) for AGNOS, extracted from attn11 so consumers (anukulana, the murti load-seam) run a transformer without depending on attn11-the-binary. Pure Cyrius, f64, bit-identical to attn11's forward."
+description = "rupantara (रूपान्तर — transformation / metamorphosis) — sovereign transformer FORWARD blocks (causal MHA/GQA/MQA attention / GELU MLP / LayerNorm / pre-norm block / learned positional embeddings / weight-tied LM head / KV-cache decode, plus the modern-block leaves: RMSNorm / RoPE / SwiGLU / the attention gate) for AGNOS, extracted from attn11 so consumers (anukulana, the murti load-seam) run a transformer without depending on attn11-the-binary. Pure Cyrius, f64, bit-identical to attn11's forward."
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/rupantara"
 language = "cyrius"
@@ -25,6 +25,7 @@ modules = [
     "src/guard.cyr",
     "src/norm.cyr",
     "src/act.cyr",
+    "src/rope.cyr",
     "src/attn.cyr",
     "src/mlp.cyr",
     "src/gpu.cyr",

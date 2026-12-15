@@ -1,0 +1,299 @@
+# tests/tcyr/modern.tcyr — 0.6.2's modern-block forward leaves against attn11 1.18.1's
+# own code (the _a11_* oracles in tests/reference.cyr, verbatim), bit for bit:
+#   - ru_rms_fwd (eps = ru_rms_eps()) == attn11's rms_fwd, QK-norm's head-row form too;
+#   - ru_sigmoid_fwd == attn11's sigmoid1 over [-40, 40] and the edge values;
+#   - ru_swiglu_fwd == attn11's swiglu_fwd (fc, up, h, y), with biases and without;
+#   - ru_rope_fwd (base = ru_rope_base()) == attn11's rope_apply_fwd, Q and K shapes;
+#   - ru_attn_gate_fwd == attn11's gate branch, batch (cpre) and row forms;
+# plus what attn11 has no oracle for: the single-row decode forms equal the batch rows,
+# RoPE at another base (500000, llama 3's), RMSNorm at another eps, and the untied head
+# (docs/development/issues/2026-12-12-attn11-modern-block-forward-leaves.md).
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/common.cyr"
+include "tests/reference.cyr"
+
+# 500000 as f64, llama 3's RoPE base
+fn _base500k(): i64 { return f64_from(500000); }
+
+# x = (i - 400) / 10 for i < 801 ([-40, 40]), then +0, -0, the smallest subnormal, ±1000
+# and ±710 (past exp's overflow point), in n = 808 slots
+fn _sweep808(x): i64 {
+    var i = 0;
+    while (i < 801) { store64(x + i * 8, f64_div(f64_from(i - 400), f64_from(10))); i = i + 1; }
+    store64(x + 801 * 8, 0);
+    store64(x + 802 * 8, 0x8000000000000000);
+    store64(x + 803 * 8, 1);
+    store64(x + 804 * 8, f64_from(1000));
+    store64(x + 805 * 8, f64_sub(f64_from(0), f64_from(1000)));
+    store64(x + 806 * 8, f64_from(710));
+    store64(x + 807 * 8, f64_sub(f64_from(0), f64_from(710)));
+    return 0;
+}
+
+# ru_rms_fwd vs attn11's rms_fwd on one random (M, C): y and rstd, then in place, then
+# with rstd = 0 (y unchanged).
+fn _rms_case(M, C, seed, name): i64 {
+    rng_seed64(seed);
+    var x = t_alloc(M * C); fill_rng(x, M * C);
+    var g = t_alloc(C); fill_rng(g, C);
+    var y1 = t_alloc(M * C); var y0 = t_alloc(M * C);
+    var r1 = t_alloc(M); var r0 = t_alloc(M);
+    ru_rms_fwd(x, g, y1, r1, M, C, ru_rms_eps());
+    _a11_rms_fwd(x, g, y0, r0, M, C);
+    var d = bits_diff(y1, y0, M * C) + bits_diff(r1, r0, M);
+    var xi = t_alloc(M * C);
+    t_copy(xi, x, M * C);
+    ru_rms_fwd(xi, g, xi, r1, M, C, ru_rms_eps());
+    d = d + bits_diff(xi, y0, M * C);
+    ru_rms_fwd(x, g, y1, 0, M, C, ru_rms_eps());
+    d = d + bits_diff(y1, y0, M * C);
+    assert_eq(d, 0, name);
+    return 0;
+}
+
+fn test_rms() {
+    test_group("modern: ru_rms_fwd == attn11 rms_fwd");
+    _rms_case(1, 1, 41, "rms == attn11 (1 x 1)");
+    _rms_case(40, 7, 42, "rms == attn11 (40 x 7)");
+    _rms_case(5, 32, 43, "rms == attn11 (5 x 32)");
+    _rms_case(16, 768, 44, "rms == attn11 (16 x 768)");
+    _rms_case(64, 12, 46, "rms == attn11 (64 x 12)");
+    # QK-norm: (T, C) queries as (T*nh, hd) head rows with one shared gain(hd), as attn_fwd_m
+    _rms_case(6 * 4, 8, 45, "QK-norm head rows == attn11 (T 6, nh 4, hd 8)");
+    _rms_case(9 * 3, 6, 47, "QK-norm head rows == attn11 (T 9, nh 3, hd 6)");
+    # a known value at another eps: x = (3, 4), gamma 1, eps 1e-6 -> x / sqrt(12.5 + 1e-6)
+    var x = t_alloc(2); store64(x, f64_from(3)); store64(x + 8, f64_from(4));
+    var g = t_alloc(2); store64(g, f64_from(1)); store64(g + 8, f64_from(1));
+    var y = t_alloc(2);
+    var e6 = f64_div(f64_from(1), f64_from(1000000));
+    ru_rms_fwd(x, g, y, 0, 1, 2, e6);
+    var want = f64_div(f64_from(4), f64_sqrt(f64_add(f64_div(f64_from(25), f64_from(2)), e6)));
+    assert(f64_close_rel(load64(y + 8), want, tol_pow10(12)), "rms at eps 1e-6: 4 / sqrt(12.5 + 1e-6)");
+    var y5 = t_alloc(2);
+    ru_rms_fwd(x, g, y5, 0, 1, 2, ru_rms_eps());
+    assert(load64(y5 + 8) != load64(y + 8), "eps is read: 1e-5 and 1e-6 differ");
+    return 0;
+}
+
+fn test_sigmoid() {
+    test_group("modern: ru_sigmoid_fwd == attn11 sigmoid1");
+    var n = 808;
+    var x = t_alloc(n); _sweep808(x);
+    var y = t_alloc(n);
+    ru_sigmoid_fwd(x, y, n);
+    var d = 0;
+    var i = 0;
+    while (i < n) {
+        if (load64(y + i * 8) != _a11_sigmoid1(load64(x + i * 8))) { d = d + 1; }
+        i = i + 1;
+    }
+    assert_eq(d, 0, "sigmoid == attn11 over [-40, 40], ±0, a subnormal, ±710, ±1000");
+    ru_sigmoid_fwd(x, x, n);
+    assert_eq(bits_diff(x, y, n), 0, "sigmoid in place (y == x)");
+    var z = t_alloc(1); store64(z, 0);
+    ru_sigmoid_fwd(z, z, 1);
+    assert_eq(load64(z), f64_div(f64_from(1), f64_from(2)), "sigmoid(0) == 0.5 exactly");
+    return 0;
+}
+
+# ru_swiglu_fwd vs attn11's swiglu_fwd on one random (M, C, F): fc, up, h and y; then each
+# row alone (M = 1) against the batch row.
+fn _swiglu_case(M, C, F, bias, seed, name): i64 {
+    rng_seed64(seed);
+    var x = t_alloc(M * C); fill_rng(x, M * C);
+    var W1 = t_alloc(C * F); fill_rng(W1, C * F);
+    var W3 = t_alloc(C * F); fill_rng(W3, C * F);
+    var W2 = t_alloc(F * C); fill_rng(W2, F * C);
+    var b1 = 0; var b3 = 0; var b2 = 0;
+    if (bias == 1) {
+        b1 = t_alloc(F); fill_rng(b1, F);
+        b3 = t_alloc(F); fill_rng(b3, F);
+        b2 = t_alloc(C); fill_rng(b2, C);
+    }
+    var fc1 = t_alloc(M * F); var up1 = t_alloc(M * F); var h1 = t_alloc(M * F); var y1 = t_alloc(M * C);
+    var fc0 = t_alloc(M * F); var up0 = t_alloc(M * F); var h0 = t_alloc(M * F); var y0 = t_alloc(M * C);
+    ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc1, up1, h1, y1, M, C, F);
+    _a11_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc0, up0, h0, y0, M, C, F);
+    var d = bits_diff(fc1, fc0, M * F) + bits_diff(up1, up0, M * F) + bits_diff(h1, h0, M * F);
+    d = d + bits_diff(y1, y0, M * C);
+    var yr = t_alloc(C);
+    var m = 0;
+    while (m < M) {
+        ru_swiglu_fwd(x + m * C * 8, W1, b1, W3, b3, W2, b2, fc1, up1, h1, yr, 1, C, F);
+        d = d + bits_diff(yr, y0 + m * C * 8, C);
+        m = m + 1;
+    }
+    assert_eq(d, 0, name);
+    return 0;
+}
+
+fn test_swiglu() {
+    test_group("modern: ru_swiglu_fwd == attn11 swiglu_fwd");
+    _swiglu_case(1, 1, 1, 1, 51, "swiglu == attn11 (1 x 1 x 1, biases)");
+    _swiglu_case(4, 8, 21, 1, 52, "swiglu == attn11 (4 x 8 x 21, biases), rows == batch");
+    _swiglu_case(5, 12, 32, 0, 53, "swiglu == attn11 (5 x 12 x 32, no biases), rows == batch");
+    _swiglu_case(3, 33, 88, 1, 54, "swiglu == attn11 (3 x 33 x 88, biases), rows == batch");
+    return 0;
+}
+
+# ru_rope_fwd at attn11's base vs attn11's rope_apply_fwd, on random (rows, width) with
+# nh heads at pos0; then each row alone at pos0 + r against the batch row, at base 10000
+# and at 500000.
+fn _rope_case(rows, nh, hd, pos0, seed, name): i64 {
+    rng_seed64(seed);
+    var w = nh * hd;
+    var X = t_alloc(rows * w); fill_rng(X, rows * w);
+    var A = t_alloc(rows * w); var B = t_alloc(rows * w);
+    t_copy(A, X, rows * w); t_copy(B, X, rows * w);
+    ru_rope_fwd(A, rows, pos0, w, nh, ru_rope_base());
+    _a11_rope_apply_fwd(B, rows, pos0, w, nh);
+    var d = bits_diff(A, B, rows * w);
+    var L = t_alloc(rows * w);
+    t_copy(L, X, rows * w);
+    ru_rope_fwd(L, rows, pos0, w, nh, _base500k());
+    var R = t_alloc(w);
+    var r = 0;
+    while (r < rows) {
+        t_copy(R, X + r * w * 8, w);
+        ru_rope_fwd(R, 1, pos0 + r, w, nh, ru_rope_base());
+        d = d + bits_diff(R, A + r * w * 8, w);
+        t_copy(R, X + r * w * 8, w);
+        ru_rope_fwd(R, 1, pos0 + r, w, nh, _base500k());
+        d = d + bits_diff(R, L + r * w * 8, w);
+        r = r + 1;
+    }
+    assert_eq(d, 0, name);
+    return 0;
+}
+
+fn test_rope() {
+    test_group("modern: ru_rope_fwd == attn11 rope_apply_fwd");
+    _rope_case(1, 1, 2, 0, 61, "rope == attn11 (1 row, hd 2, pos 0)");
+    _rope_case(7, 4, 8, 0, 62, "rope == attn11 (Q: 7 rows, nh 4, hd 8), rows == batch");
+    _rope_case(7, 2, 8, 0, 63, "rope == attn11 (K: 7 rows, nkv 2, hd 8), rows == batch");
+    _rope_case(5, 3, 6, 37, 64, "rope == attn11 (pos0 37, nh 3, hd 6), rows == batch");
+    _rope_case(3, 2, 64, 1021, 65, "rope == attn11 (pos0 1021, hd 64), rows == batch");
+    _rope_case(2, 1, 5, 9, 66, "rope == attn11 (odd hd 5: the last element unrotated)");
+    # the base is read: at hd 4, pair 1 rotates by m * base^(-1/2); at base 500000 and m = 1
+    # that is t = 1/sqrt(500000), so (1, 0) -> (cos t, sin t), against the series to t^5
+    var X = t_alloc(4);
+    store64(X, f64_from(1)); store64(X + 8, 0); store64(X + 16, f64_from(1)); store64(X + 24, 0);
+    ru_rope_fwd(X, 1, 1, 4, 1, _base500k());
+    var t = f64_div(f64_from(1), f64_sqrt(f64_from(500000)));
+    var t2 = f64_mul(t, t);
+    var ct = f64_add(f64_sub(f64_from(1), f64_div(t2, f64_from(2))), f64_div(f64_mul(t2, t2), f64_from(24)));
+    var t3 = f64_mul(t2, t);
+    var st = f64_add(f64_sub(t, f64_div(t3, f64_from(6))), f64_div(f64_mul(t3, t2), f64_from(120)));
+    assert(f64_close(load64(X + 16), ct, tol_pow10(12)) && f64_close(load64(X + 24), st, tol_pow10(12)),
+      "rope base 500000: pair 1 at m = 1 is (cos t, sin t), t = 500000^(-1/2)");
+    # pair 0 (theta 1 rad) at m = 1: (cos 1, sin 1) whatever the base
+    var c1 = f64_div(f64_from(5403023058681398), f64_from(10000000000000000));
+    var s1 = f64_div(f64_from(8414709848078965), f64_from(10000000000000000));
+    assert(f64_close(load64(X), c1, tol_pow10(12)) && f64_close(load64(X + 8), s1, tol_pow10(12)),
+      "rope pair 0 at m = 1 is (cos 1, sin 1)");
+    # a rotation keeps each pair's length: over 9 rows at base 500000, pos0 4000. Within
+    # 1e-10: the binary powering lets the squared length drift by about 4.3e-16 * m
+    # (1.7e-12 at m = 4000, 5.7e-11 at m = 131071), attn11's construction exactly
+    rng_seed64(67);
+    var n = 9 * 16;
+    var Y = t_alloc(n); fill_det(Y, n, 5);
+    var Z = t_alloc(n); t_copy(Z, Y, n);
+    ru_rope_fwd(Z, 9, 4000, 16, 2, _base500k());
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        var a0 = load64(Y + i * 8); var a1 = load64(Y + i * 8 + 8);
+        var z0 = load64(Z + i * 8); var z1 = load64(Z + i * 8 + 8);
+        var na = f64_add(f64_mul(a0, a0), f64_mul(a1, a1));
+        var nz = f64_add(f64_mul(z0, z0), f64_mul(z1, z1));
+        if (f64_close_rel(nz, na, tol_pow10(10)) == 0) { bad = bad + 1; }
+        i = i + 2;
+    }
+    assert_eq(bad, 0, "rope keeps every pair's length (base 500000, pos0 4000)");
+    return 0;
+}
+
+# ru_attn_gate_fwd vs attn11's gate branch: gs, concat and cpre over M rows, then each row
+# with cpre = 0 against attn_fwd_row_m's form.
+fn _gate_case(M, C, seed, name): i64 {
+    rng_seed64(seed);
+    var x = t_alloc(M * C); fill_rng(x, M * C);
+    var Wg = t_alloc(C * C); fill_rng(Wg, C * C);
+    var cc = t_alloc(M * C); fill_rng(cc, M * C);
+    var c1 = t_alloc(M * C); var c0 = t_alloc(M * C);
+    t_copy(c1, cc, M * C); t_copy(c0, cc, M * C);
+    var g1 = t_alloc(M * C); var g0 = t_alloc(M * C);
+    var p1 = t_alloc(M * C); var p0 = t_alloc(M * C);
+    ru_attn_gate_fwd(x, Wg, g1, c1, p1, M, C);
+    _a11_gate(x, Wg, g0, c0, p0, M, C);
+    var d = bits_diff(g1, g0, M * C) + bits_diff(c1, c0, M * C) + bits_diff(p1, p0, M * C);
+    var gr1 = t_alloc(C); var gr0 = t_alloc(C);
+    var r1 = t_alloc(C); var r0 = t_alloc(C);
+    var m = 0;
+    while (m < M) {
+        t_copy(r1, cc + m * C * 8, C); t_copy(r0, cc + m * C * 8, C);
+        ru_attn_gate_fwd(x + m * C * 8, Wg, gr1, r1, 0, 1, C);
+        _a11_gate_row(x + m * C * 8, Wg, gr0, r0, C);
+        d = d + bits_diff(r1, r0, C) + bits_diff(r1, c0 + m * C * 8, C);
+        m = m + 1;
+    }
+    assert_eq(d, 0, name);
+    return 0;
+}
+
+fn test_gate() {
+    test_group("modern: ru_attn_gate_fwd == attn11's gate");
+    _gate_case(1, 1, 71, "gate == attn11 (1 x 1)");
+    _gate_case(5, 8, 72, "gate == attn11 (5 x 8), rows == batch");
+    _gate_case(4, 21, 73, "gate == attn11 (4 x 21), rows == batch");
+    return 0;
+}
+
+# The untied head is ru_head_fwd given the head matrix instead of tok_emb: logits are
+# f . W_head[v], not f . tok_emb[v].
+fn test_untied_head() {
+    test_group("modern: the untied head");
+    var C = 6; var V = 5; var n = 2;
+    var f = t_alloc(n * C); fill_det(f, n * C, 81);
+    var E = t_alloc(V * C); fill_det(E, V * C, 82);
+    var H = t_alloc(V * C); fill_det(H, V * C, 83);
+    var lh = t_alloc(n * V);
+    var le = t_alloc(n * V);
+    ru_head_fwd(f, H, lh, n, C, V);
+    ru_head_fwd(f, E, le, n, C, V);
+    var bad = 0;
+    var t = 0;
+    while (t < n) {
+        var v = 0;
+        while (v < V) {
+            var s = f64_from(0);
+            var c = 0;
+            while (c < C) {
+                s = f64_add(s, f64_mul(load64(f + (t * C + c) * 8), load64(H + (v * C + c) * 8)));
+                c = c + 1;
+            }
+            if (f64_close(load64(lh + (t * V + v) * 8), s, tol_pow10(12)) == 0) { bad = bad + 1; }
+            v = v + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "ru_head_fwd(f, W_head) == f . W_head^T");
+    assert(bits_diff(lh, le, n * V) > 0, "and differs from the tied head");
+    return 0;
+}
+
+# runs the suite; the exit code is the failure count
+fn main(): i64 {
+    alloc_init();
+    test_rms();
+    test_sigmoid();
+    test_swiglu();
+    test_rope();
+    test_gate();
+    test_untied_head();
+    return assert_summary();
+}
+
+var rc = main();
+syscall(SYS_EXIT, rc);

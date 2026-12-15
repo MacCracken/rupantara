@@ -127,3 +127,50 @@ Every output is bit-identical.
   The model forward's +17–18% sits inside that band. Compare 0.6.0 with 0.5.3
   through the A/B above, not the CSV.
 
+
+## 0.6.2: the softmax at GPT-2's vocabulary, and the modern-block leaves (2026-12-15, Ryzen 7 5800H)
+
+**`ru_softmax_fwd` over 8 × 50,257 logits**, the rows of anukūlana's LoRA
+head-adapter step (`docs/development/issues/2026-11-09-anukulana-softmax-exp-cost.md`).
+The 0.6.1 loop against 0.6.2, measured in one process over 5 alternating pairs:
+
+| | 0.6.1 | 0.6.2 |
+|---|---:|---:|
+| `ru_softmax_fwd` 8 × 50,257 (median) | 9.06 ms | 8.56 ms |
+| per logit | 22.5 ns | 21.3 ns |
+
+Each output is bit-identical: the normalize pass is one `f64v_scale` instead of
+a scalar loop, and a multiply rounds once either way. The three passes, timed
+alone over the same rows:
+
+| Pass | Time |
+|---|---:|
+| row max | 0.80 ms |
+| subtract, `f64_exp`, store, sum | 6.6 ms, of which `f64_exp` about 5.5 |
+| normalize (0.6.1's scalar loop) | 0.90 ms |
+
+- **`f64_exp` is about 14 ns a call and two thirds of the softmax.** It is the
+  cyrius builtin: x87 on x86_64, the polyfill on aarch64. ganita's `tanh`
+  filing measured the same 15–17 ns on this CPU.
+- **It stays, because it is the bit contract.** A polynomial `exp` could be
+  faster and identical on both targets, but it moves bits, so it needs a
+  parity decision with attn11. ganita's proposed correctly rounded tier is the
+  likely source; see the roadmap backlog.
+- **What a consumer should budget:** about 21 ns per logit, so 8.6 ms for 8
+  rows of GPT-2's vocabulary, and 1.05 ms for the 1-row decode case
+  (`ru_softmax_fwd 1x50257`).
+
+**The modern-block leaves** at GPT-2-class widths, one `make bench` run:
+
+| Benchmark | Time |
+|---|---:|
+| `ru_rms_fwd` 64 × 768 | 278 µs |
+| `ru_rope_fwd` 64 rows × 768 (12 heads of 64) from position 960 | 366 µs |
+| `ru_swiglu_fwd` 16 × 768, F = 2048 | 25.3 ms |
+| `ru_attn_gate_fwd` 16 × 768 | 3.83 ms |
+
+- **RMSNorm is half of LayerNorm** (543 µs in the same run): one pass over the
+  row for the statistics instead of two, and no beta.
+- **RoPE costs one binary powering per (pair, row)**, about 6 µs a row here,
+  against 3 linear projections of the same row that each cost far more.
+- **SwiGLU and the gate are their `linear_fwd` calls:** 3 matmuls and 1.

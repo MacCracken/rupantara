@@ -7,7 +7,7 @@
 > training, not tensors, not the importer. Pre-1.0: surface may move, no freeze
 > until v1.0.
 
-## Where it stands (0.6.0)
+## Where it stands (0.6.2)
 
 The GPT-2-shaped forward and KV-cache decode are done. That covers MHA/GQA/MQA
 attention, the GELU MLP, LayerNorm, learned positions and the weight-tied head.
@@ -24,8 +24,18 @@ entries exist. A fuzz harness, benchmarks and a security audit are in place.
 - the lean model scratch;
 - GPT-2-small throughput.
 
-Both consumers are on cyrius 6.7.18, rosnet 1.4.1 and rupantara 0.5.3; moving
-them to 0.6.0 is the remaining 0.6.x work.
+0.6.1 added `ru_gelu_fwd_t`, attn11's filed proposal. Both consumers are on 0.6.1
+(attn11 1.15.3, anukūlana 1.5.1), and anukūlana's GPT-2 fidelity gate is green
+through it.
+
+0.6.2 repaired the filed issues:
+
+- attn11's modern-block forward leaves (RMSNorm, RoPE, SwiGLU, the gate) are
+  ported, bit-identical to attn11 1.18.1 (ADR 0004);
+- the 29 layout helpers anukūlana uses are pinned by a test;
+- the softmax is 5.6% faster, bit for bit.
+
+Every existing output keeps its bits.
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 
@@ -63,41 +73,58 @@ not here.
 
 ---
 
-## 0.6.x — consumers on real models
+## 0.6.x — consumers on real models (complete)
 
-**Goal:** anukūlana runs a real GPT-2 through rupantara end to end, at any run
-length, on a current rupantara.
+Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md` and `state.md`.
 
-The rupantara side shipped in 0.6.0. What remains is cross-repo:
-
-- **⚠ Cross-repo, anukūlana:**
-  - drop the run-length repack. `anuk_gpt2_import` overrides `T` to the run
-    length and packs a fresh ~1 GB parameter buffer for each length. It can
-    import once at the file's `T` (1024) and call `ru_model_fwd_n(_s)` with
-    any `n`;
-  - move `[deps.rupantara]` to 0.6.0.
-- **⚠ Cross-repo, attn11:** move `[deps.rupantara]` to 0.6.0 and re-run its
-  suite. It passed 1,089/1,089, `test_rupantara_parity` included, built against
-  the 0.6.0 bundle on 2026-11-09.
-- **Acceptance:** anukūlana's GPT-2 fidelity gate (`make fidelity`,
-  `gpt2-oracle`, its 1.3.x item) is green through rupantara on the
-  maintainer's machine. That is the v1.0 consumer criterion.
+- **Both consumers are on 0.6.1:** attn11 1.15.3 and anukūlana 1.5.1.
+- **The run-length repack is gone.** anukūlana imports once at the full context and runs
+  `ru_model_fwd_n`.
+- **The fidelity gate is green through rupantara** on the real GPT-2: worst maxrel 1.049e-6.
 
 ## 0.7.x — the API shape the freeze will lock
 
 **Goal:** make every decision that would be expensive to change after 1.0.
 
 - **An extensible config.** The descriptor is a fixed `i64[8]`, and anukūlana
-  allocates exactly 64 bytes for it. RoPE, RMSNorm and SwiGLU each need fields:
-  the position kind and RoPE base, the norm kind and eps, the MLP kind.
-  - Choose the growth path now. One option is a larger descriptor whose
-    reserved slots mean "the GPT-2 default" when 0, sized by a function such as
-    `ru_cfg_slots()`. Then post-1.0 architecture work is additive.
+  allocates exactly 64 bytes for it. The modern block needs fields, as the
+  attn11 filing lists them
+  ([`issues/2026-12-12-attn11-modern-block-forward-leaves.md`](issues/2026-12-12-attn11-modern-block-forward-leaves.md)).
+  Its leaves landed in 0.6.2 and take these values as arguments today.
+  - **The fields to reserve, 0 meaning the GPT-2 default:**
+    - the norm kind and its eps (1e-5 and 1e-6 are both common);
+    - the position kind (`pos_kind = 1` is RoPE), the RoPE base (10000 or
+      500000), and a slot for llama 3.1's frequency scaling;
+    - the MLP kind (F is already a field);
+    - the untied head;
+    - QK-norm, and its form if both Qwen3's (per head) and OLMo 2's (full
+      projection) are wanted;
+    - the attention gate.
+  - **Decide the biases:** keep zeroed slots for RMSNorm's beta and the SwiGLU
+    biases, as attn11 does, or drop them from the layout. Record it, with the
+    layout of the new parameters. attn11 appends them (`_o_tail`, then the head
+    after `lnf_b`), and matching its offsets keeps the parity gate simple.
+  - **anukūlana's constraints**
+    ([`issues/2026-11-09-anukulana-uses-29-layout-helpers.md`](issues/2026-11-09-anukulana-uses-29-layout-helpers.md)):
+    - slots 0–7 keep their meaning: anukūlana stores them in every checkpoint;
+    - its frozen 1.x API takes a caller-allocated 64-byte `cfg`, so a larger
+      required descriptor is a 2.0 change for it. Prefer an additive path: new
+      slots that default when absent, or a separate extension block.
+      `ru_cfg_slots()` sizes any larger form.
   - Migrate the consumers in the same release.
-- **Public names for the layout helpers.** anukūlana uses 22 underscore helpers
-  as the layout API (`_cfg_*`, `_ru_o_*`, `_p_*`, `_b?`, `_ru_blk_base`).
-  Either freeze them as they are, or give them public names and keep the
-  underscore names as aliases through 1.x.
+- **Public names for the layout helpers.** anukūlana uses **29** underscore
+  helpers as the layout API, listed in
+  [`issues/2026-11-09-anukulana-uses-29-layout-helpers.md`](issues/2026-11-09-anukulana-uses-29-layout-helpers.md)
+  and in `docs/api.md`:
+  - 8 config readers (`_cfg_*`);
+  - 13 block offsets (`_ru_blk_base` and `_ru_o_*`);
+  - 4 model pointers (`_p_*`);
+  - 4 bias pointers (`_b?`).
+
+  `tests/tcyr/layout.tcyr` pins all 29 by name and value. Either freeze them as
+  they are, or give them public names and keep the underscore names as aliases
+  through 1.x. anukūlana moves to the public names in the release that adopts
+  them.
 - **The allocating entries.** `ru_model_fwd` and `ru_model_fwd_row` allocate
   on every call from an allocator that never frees. Keep them as a documented
   convenience, or deprecate them in favour of the `_s` entries.
@@ -146,15 +173,22 @@ on the 1.0 surface. Each gets its own ADR if it touches the bit contract.
 
 ### Architecture breadth
 
-These build on the extensible config from 0.7.x. Each is ported from attn11
-where attn11 has it, and parity-tested, when an import needs it (for example a
-Llama-class model).
+The demand exists. anukūlana's llama import (its 1.8.x) needs the modern block,
+and attn11 1.18.1 has all of it. **The leaves landed in 0.6.2**, ported from
+attn11 bit for bit (ADR 0004): `ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd` and
+`ru_attn_gate_fwd`. QK-norm is `ru_rms_fwd` over head rows, and the untied head
+is `ru_head_fwd` given the head matrix. What remains builds on the extensible
+config from 0.7.x:
 
-- **RoPE positions.** `pos_kind = 1` is already reserved in `ru_attn_fwd`, which
-  rejects it today.
-- **RMSNorm.**
-- **The SwiGLU MLP**, with its gated parameter layout.
-- **An untied LM head.**
+- **Model entries that select them from the descriptor**, each with its
+  single-row decode form, bit-identical to the batch forward. RoPE enters
+  `ru_attn_fwd` as `pos_kind = 1`, which it rejects today.
+- **⚠ Cross-repo, attn11:** re-fold `rms_fwd`, `rope_apply_fwd`, `swiglu_fwd`
+  and the gate onto the leaves, with its whole forward bit-identical with each
+  flag on, and its gradient checks green in one binary.
+- **⚠ Cross-repo, anukūlana:** import a llama-class checkpoint on rupantara
+  (its 1.8.x). The importer permutes Hugging Face Wq/Wk rows to the interleaved
+  RoPE form.
 
 ### GPU
 
@@ -177,8 +211,14 @@ Llama-class model).
 - **AVX2 in rupantara's own kernels.** rosnet 1.4.1's `linear_fwd` already has
   an unfused AVX2 path, through a runtime CPU check and the stdlib `simd` leaf.
   The attention and head dots could follow if their 4-lane order is kept.
-- **A faster GELU `tanh`.** It would change bits, so it needs an explicit
-  parity-policy decision with attn11 first.
+- **A faster `tanh` and `exp`.** GELU's `tanh` and the softmax's `exp` are most
+  of their kernels: `exp` is about two thirds of `ru_softmax_fwd`, which is a
+  third of anukūlana's head-adapter step (`docs/benchmarks.md`). Either change
+  moves bits, so it needs an explicit parity-policy decision with attn11 first.
+  - ganita's proposed correctly rounded tier (from impetus's `crmath`) would
+    give an `exp` that is portable and correctly rounded. That would also close
+    the 1-ulp x86_64/aarch64 gap the reproducibility item is about.
+  - Its speed against the builtin has not been measured.
 
 ### Serving
 

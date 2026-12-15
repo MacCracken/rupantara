@@ -1,0 +1,113 @@
+# @public — rotary position embedding (RoPE) FORWARD (0.6.2). Ported bit-identical from
+# attn11 1.18.1 `src/attn.cyr` (rope_apply_fwd, _rope_unit_cossin and _rope_pow, its GPU
+# table path removed), with the base an argument instead of attn11's fixed ROPE_BASE.
+# Source: Su et al. (2021), "RoFormer: Enhanced Transformer with Rotary Position
+# Embedding", arXiv:2104.09864.
+#
+# CONVENTION: the INTERLEAVED pairs (2k, 2k+1) of each head rotate together, Meta's
+# original llama form and attn11's. Hugging Face llama checkpoints store Wq and Wk
+# permuted for the half-split ("rotate_half") form, so an importer permutes their output
+# rows back to this one. theta_k = base^(-2k/hd) for k < hd/2; position m rotates pair k
+# by m * theta_k.
+#
+# PORTABLE TRIG (attn11's construction, kept for the bits): no sin/cos builtin (aarch64
+# has none). theta_k is in (0, 1] for base >= 1, so cos/sin theta_k come from a Maclaurin
+# series with no range reduction, renormalized to unit magnitude, and
+# (cos m*theta, sin m*theta) = (cos theta + i sin theta)^m by binary exponentiation: only
+# f64 add / mul / div, f64_sqrt and f64_pow. Position m's rotation is computed from m
+# directly, not by a row-to-row recurrence, so position m gets the same bits in a batch
+# call and in a single-row decode call. Each squaring doubles the pair's magnitude error,
+# so a rotated pair's squared length drifts by about 4.3e-16 * m relative (measured
+# 2026-12-15: 1.7e-12 at m = 4000, 5.7e-11 at m = 131071, llama 3.1's context).
+
+# 10000 as f64: attn11's ROPE_BASE, and llama 1 and 2's base. llama 3 uses 500000.
+fn ru_rope_base(): i64 { return f64_from(10000); }
+
+# Maclaurin cos/sin of theta in (0, 1] -> unit (cos, sin) into cout / sout. The series
+# run through theta^16 (cos) and theta^17 (sin), about 1e-15 at theta = 1; the pair is
+# renormalized to exactly unit magnitude so powering it cannot drift the magnitude.
+fn _ru_rope_unit_cossin(theta, cout, sout): i64 {
+    var t2 = f64_mul(theta, theta);
+    var one = f64_from(1);
+    # sin(t) = t(1 - t^2/6(1 - t^2/20(1 - t^2/42(1 - t^2/72(1 - t^2/110(1 - t^2/156(1 - t^2/210(1 - t^2/272))))))))
+    var sp = f64_sub(one, f64_div(t2, f64_from(272)));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(210)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(156)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(110)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(72)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(42)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(20)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(6)), sp));
+    var sv = f64_mul(theta, sp);
+    # cos(t) = 1 - t^2/2(1 - t^2/12(1 - t^2/30(1 - t^2/56(1 - t^2/90(1 - t^2/132(1 - t^2/182(1 - t^2/240)))))))
+    var cp = f64_sub(one, f64_div(t2, f64_from(240)));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(182)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(132)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(90)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(56)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(30)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(12)), cp));
+    var cv = f64_sub(one, f64_mul(f64_div(t2, f64_from(2)), cp));
+    var nrm = f64_div(one, f64_sqrt(f64_add(f64_mul(cv, cv), f64_mul(sv, sv))));
+    store64(cout, f64_mul(cv, nrm));
+    store64(sout, f64_mul(sv, nrm));
+    return 0;
+}
+
+# (cos m*theta, sin m*theta) = (c0 + i*s0)^m by binary exponentiation, into cout / sout.
+# m == 0 gives (1, 0). Complex multiply: (a + ib)(c + id) = (ac - bd) + i(ad + bc).
+fn _ru_rope_pow(c0, s0, m, cout, sout): i64 {
+    var rc = f64_from(1); var rs = f64_from(0);   # the identity
+    var bc = c0; var bs = s0;                     # the running base
+    var e = m;
+    while (e > 0) {
+        if ((e % 2) == 1) {
+            var nrc = f64_sub(f64_mul(rc, bc), f64_mul(rs, bs));
+            var nrs = f64_add(f64_mul(rc, bs), f64_mul(rs, bc));
+            rc = nrc; rs = nrs;
+        }
+        var sbc = f64_sub(f64_mul(bc, bc), f64_mul(bs, bs));
+        var sbs = f64_add(f64_mul(bc, bs), f64_mul(bs, bc));
+        bc = sbc; bs = sbs;
+        e = e / 2;
+    }
+    store64(cout, rc); store64(sout, rs);
+    return 0;
+}
+
+# Rotate X(rows, width) in place. Row r is at absolute position pos0 + r, each of the nh
+# heads is a contiguous hd = width/nh block, and each pair (2k, 2k+1) of a head rotates by
+# (pos0 + r) * theta_k. Run it on Q (width C, nh query heads) and on K (width Ckv, nkv K/V
+# heads) after the projections, after QK-norm if any, and before the attention core. One
+# row at pos0 = pos is the cached-decode form, bit-identical to row pos of a batch call.
+# base is an f64: ru_rope_base() gives attn11's rotation bit for bit. A leaf kernel: dims
+# are trusted; hd should be even (an odd hd leaves each head's last element unrotated, as
+# attn11's does), base >= 1 and pos0 >= 0.
+fn ru_rope_fwd(X, rows, pos0, width, nh, base): i64 {
+    var hd = width / nh;
+    var hdp = hd / 2;
+    var cs[32];                     # [c0, s0, c, s] scratch
+    var k = 0;
+    while (k < hdp) {
+        # theta_k = base^(-(2k)/hd); the base rotation (cos, sin theta_k) once per k
+        var ex = f64_div(f64_from(0 - (2 * k)), f64_from(hd));
+        var th = f64_pow(base, ex);
+        _ru_rope_unit_cossin(th, &cs, &cs + 8);
+        var r = 0;
+        while (r < rows) {
+            _ru_rope_pow(load64(&cs), load64(&cs + 8), pos0 + r, &cs + 16, &cs + 24);
+            var c = load64(&cs + 16); var s = load64(&cs + 24);
+            var h = 0;
+            while (h < nh) {
+                var p = X + (r * width + h * hd + 2 * k) * 8;
+                var x0 = load64(p); var x1 = load64(p + 8);
+                store64(p,     f64_sub(f64_mul(x0, c), f64_mul(x1, s)));
+                store64(p + 8, f64_add(f64_mul(x0, s), f64_mul(x1, c)));
+                h = h + 1;
+            }
+            r = r + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}

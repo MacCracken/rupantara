@@ -1,9 +1,23 @@
 # rupantara — Current State
 
-> **Last refresh**: 2026-11-09 (0.6.1) | **Cadence**: every release.
+> **Last refresh**: 2026-12-15 (0.6.2) | **Cadence**: every release.
 > `CLAUDE.md` is preferences/process; this file is volatile state.
 
 ## Version
+
+**0.6.2 (2026-12-15):** the four filed issues in [`issues/`](issues/), repaired.
+Everything is additive, and every existing output keeps its bits on both targets.
+
+- **attn11's modern-block forward leaves**, ported from attn11 1.18.1 and
+  bit-identical to its code ([ADR 0004](../adr/0004-modern-block-leaves.md)):
+  `ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd` and
+  `ru_sigmoid_fwd`. QK-norm and the untied head run on existing kernels. The
+  descriptor fields that would select them are the 0.7.x item, which now lists
+  them.
+- **anukūlana's 29 layout helpers** and the descriptor's 8 slots in 64 bytes
+  are pinned by `tests/tcyr/layout.tcyr`. The roadmap counts 29, not 22.
+- **`ru_softmax_fwd` is 5.6% faster, bit for bit.** Its `exp` cost at GPT-2's
+  vocabulary is recorded. A faster `exp` is a backlog item, gated on attn11.
 
 **0.6.1 (2026-11-09):** `ru_gelu_fwd_t`, GELU that also hands out its tanh so a
 consumer's backward reuses it. This was attn11's filed proposal
@@ -44,7 +58,7 @@ hardening, optimization and repair sweep
 
 The surface is documented in [`docs/api.md`](../api.md).
 
-**Suite: 195 assertions in 9 files, green on x86_64 and on aarch64 (qemu).**
+**Suite: 262 assertions in 11 files, green on x86_64 and on aarch64 (qemu).**
 
 | Suite | Assertions |
 |---|---:|
@@ -55,10 +69,12 @@ The surface is documented in [`docs/api.md`](../api.md).
 | `decode` | 5 |
 | `gpu` | 11 |
 | `guard` | 94 |
-| `reference` | 27 |
-| `golden` | 3 (11,550 raw bit patterns per target) |
+| `layout` | 35 |
+| `modern` | 30 |
+| `reference` | 29 |
+| `golden` | 3 (13,686 raw bit patterns per target, 23 cases) |
 
-Fuzz runs 20,000 rounds × 7 properties with 0 failures, and there are 15
+Fuzz runs 20,000 rounds × 9 properties with 0 failures, and there are 20
 benchmarks. fmt, lint, vet and doc are clean.
 
 - Execution coverage was 22/22 public functions at 0.5.2.
@@ -79,6 +95,10 @@ benchmarks. fmt, lint, vet and doc are clean.
   built against the 0.6.0 bundle. attn11's GPU,
   bidirectional, row, MLA, SSM, MoE and MTP paths are not de-duplicated:
   rupantara has no peer for them, by design.
+- **0.6.2.** It changes no existing output: the golden re-bless only appended
+  lines, on both targets. The new leaves are held to attn11 1.18.1's own code,
+  carried verbatim in `tests/reference.cyr`. attn11's suite has not been run
+  against the 0.6.2 bundle: that comes with its re-fold, a cross-repo step.
 
 ## Toolchain
 
@@ -107,13 +127,13 @@ Cyrius pin **6.7.18** (`cyrius.cyml`). Dependencies:
 
 ## Build artifacts
 
-- `programs/smoke.cyr` → `build/rupantara_smoke` (link-check; 38,784 B with DCE: rosnet 1.4.1's `simd` leaf and AVX2 path).
+- `programs/smoke.cyr` → `build/rupantara_smoke` (link-check; 42,880 B with DCE: rosnet 1.4.1's `simd` leaf and AVX2 path).
 - `dist/rupantara.cyr`: the distlib bundle for consumers (`[deps.rupantara]`).
   The sidecar is `math` and `ganita`. It compiles under cyrius 6.6.2.
 - `tests/rupantara.fcyr` (fuzz) and `tests/rupantara.bcyr` (bench).
   `scripts/bench-history.sh` records into `bench-history.csv`.
 - `tests/golden.cyr` (the gate's generator) and `tests/golden/*.txt` (the
-  committed dumps, about 170 KB each). `make golden-bless` rewrites them, and
+  committed dumps, about 230 KB each). `make golden-bless` rewrites them, and
   `make test-aarch64` runs every suite under qemu.
 - CI and release workflows in `.github/workflows/`, SHA-pinned and read-only by
   default. `cyrius.lock` is gitignored.
@@ -123,25 +143,41 @@ Cyrius pin **6.7.18** (`cyrius.cyml`). Dependencies:
 Done in the consumers since 0.5.2:
 
 - anukūlana 1.2.2 decodes on `ru_model_fwd_row_s` with one scratch block, and
-  checks the `RU_ERR_*` returns;
-- both consumers moved to rupantara 0.5.3.
+  checks the `RU_ERR_*` returns.
+- **Both consumers are on rupantara 0.6.1: attn11 1.15.3 and anukūlana 1.5.1**
+  (2026-11-09). Each `cyrius.lock` is re-pinned to the tag, and the vendored
+  bundle is byte-identical to `dist/`.
+  - **attn11** trains on `ru_gelu_fwd_t`: its backward reuses the forward's
+    tanh, closing the filed issue. The default step is 14.2% faster, and 21
+    run artifacts are byte-identical. Its suite passes 1,117 on x86_64 and
+    1,110 on aarch64, `test_rupantara_parity` included.
+  - **anukūlana** imports at the file's full context (`T_run = 0`) and runs
+    short windows on `ru_model_fwd_n`, so the run-length repack is gone.
+- **anukūlana's real-checkpoint gates pass on the staged GPT-2 through 0.6.1**,
+  all nine commands. The fidelity gate is argmax-exact at every position, and
+  its worst last-row maxrel is 1.049e-6, the 1.3.0 figure exactly. This is the
+  v1.0 consumer criterion: a downstream consumer green on a real model.
 
-Open:
+Open: none for 0.6.x. The consumer releases are prepared for the maintainer to
+tag.
 
-- **anukūlana: drop the run-length repack.** `anuk_gpt2_import` overrides `T`
-  to the run length and packs a fresh ~1 GB parameter buffer for each length.
-  With 0.6.0's `ru_model_fwd_n` it can import once at the file's `T` (1024)
-  and run any `n`.
-- **anukūlana's real-checkpoint gates** (`make fidelity`, `gpt2-oracle`, …)
-  have not run since its 1.1.3. They need the maintainer's machine.
+Open from 0.6.2 (each needs the maintainer's go):
+
+- **attn11: re-fold the modern block onto the 0.6.2 leaves.** `rms_fwd`,
+  `rope_apply_fwd`, `swiglu_fwd` and the gate become calls to `ru_rms_fwd`
+  (eps `ru_rms_eps()`), `ru_rope_fwd` (base `ru_rope_base()`), `ru_swiglu_fwd`
+  and `ru_attn_gate_fwd`. rupantara's `modern` suite already holds each to
+  attn11 1.18.1's code, bit for bit.
+- **Both consumers: move `[deps.rupantara]` to 0.6.2.** Nothing they call
+  changed.
 
 ## Next
 
-[`roadmap.md`](roadmap.md) plans 0.6 → 1.0. The rupantara side of **0.6.x**
-shipped in 0.6.0. What remains of 0.6.x is cross-repo: both consumers moving to
-0.6.0, anukūlana's repack removal, and its real-checkpoint fidelity gate run
-through rupantara.
+[`roadmap.md`](roadmap.md) plans 0.6 → 1.0. **0.6.x is complete**: rupantara
+0.6.0 and 0.6.1, with both consumers moved (attn11 1.15.3, anukūlana 1.5.1).
+Next is **0.7.x**, the API shape the freeze will lock.
 
-0.7.x fixes the API shape before the freeze, 0.8.x is the freeze candidate,
-and architecture breadth (RoPE, RMSNorm, SwiGLU) is post-1.0 backlog,
-demand-gated.
+0.7.x fixes the API shape before the freeze, and 0.8.x is the freeze candidate.
+0.7.x's extensible config now carries the modern block's fields and anukūlana's
+constraints. The modern-block leaves landed in 0.6.2. Model entries that select
+them wait for that descriptor.

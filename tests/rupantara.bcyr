@@ -7,8 +7,10 @@
 #   - ru_attn_core_fwd T=128 C=768 nh=12 nkv=4  (the same with GQA)
 #   - ru_attn_core_fwd_row pos=511 C=768 nh=12  (one decode step's attention at a 512 context)
 #   - ru_head_fwd_row C=768 V=12564             (a quarter of GPT-2's weight-tied LM head, one row)
-#   - ru_ln_fwd 64x768, ru_gelu_fwd 64x3072 (and ru_gelu_fwd_t, 0.6.1), ru_softmax_fwd 1x50257,
-#     ru_embed_fwd 64x768
+#   - ru_ln_fwd 64x768, ru_gelu_fwd 64x3072 (and ru_gelu_fwd_t, 0.6.1), ru_softmax_fwd 1x50257
+#     (and 8x50257, anukulana's head-adapter step, 0.6.2), ru_embed_fwd 64x768
+#   - the modern-block leaves (0.6.2): ru_rms_fwd 64x768, ru_rope_fwd on 64 query rows of
+#     768 (12 heads), ru_swiglu_fwd 16x768 at F=2048 (8C/3), ru_attn_gate_fwd 16x768
 #   - ru_model_fwd / ru_model_fwd_row on a small GPT (V=1024 C=256 T=64 nh=4 NL=2 F=1024, bias),
 #     allocating and on caller scratch (the _s entries, 0.5.2)
 #   - GPT-2 small (V=50257 C=768 T=1024 nh=12 NL=12 F=3072, bias; 124M params, 1 GB f64,
@@ -129,6 +131,16 @@ fn bench_leaf_ops(): i64 {
     while (i < 50) { ru_softmax_fwd(lg, pr, 1, V); i = i + 1; }
     bench_batch_stop(b3, 50);
     bench_report(b3);
+    # anukulana's LoRA head adapter runs T = 8 rows of GPT-2's vocabulary per step (0.6.2)
+    var lg8 = t_alloc(8 * V);
+    var pr8 = t_alloc(8 * V);
+    _bfill(lg8, 8 * V, 19);
+    var b3b = bench_new("ru_softmax_fwd 8x50257 (a head-adapter step's rows)");
+    bench_batch_start(b3b);
+    i = 0;
+    while (i < 20) { ru_softmax_fwd(lg8, pr8, 8, V); i = i + 1; }
+    bench_batch_stop(b3b, 20);
+    bench_report(b3b);
     var Vt = 1024;
     var tok = t_alloc(M);
     i = 0;
@@ -142,6 +154,51 @@ fn bench_leaf_ops(): i64 {
     i = 0;
     while (i < 500) { ru_embed_fwd(tok, te, pe, y, M, C); i = i + 1; }
     bench_batch_stop(b4, 500);
+    bench_report(b4);
+    return 0;
+}
+
+# The modern-block leaves (0.6.2) at GPT-2-class widths: RMSNorm over 64 rows, RoPE over
+# 64 query rows (12 heads of 64) from position 960, SwiGLU over 16 rows at F = 8C/3, and
+# the attention gate over 16 rows.
+fn bench_modern(): i64 {
+    var M = 64; var C = 768; var nh = 12;
+    var x = t_alloc(M * C);
+    var g = t_alloc(C);
+    var y = t_alloc(M * C);
+    var rs = t_alloc(M);
+    _bfill(x, M * C, 20);
+    _bfill(g, C, 21);
+    var b1 = bench_new("ru_rms_fwd 64x768");
+    bench_batch_start(b1);
+    var i = 0;
+    while (i < 200) { ru_rms_fwd(x, g, y, rs, M, C, ru_rms_eps()); i = i + 1; }
+    bench_batch_stop(b1, 200);
+    bench_report(b1);
+    var b2 = bench_new("ru_rope_fwd 64x768 nh=12 pos0=960");
+    bench_batch_start(b2);
+    i = 0;
+    while (i < 50) { ru_rope_fwd(y, M, 960, C, nh, ru_rope_base()); i = i + 1; }
+    bench_batch_stop(b2, 50);
+    bench_report(b2);
+    var Ms = 16; var F = 2048;
+    var W1 = t_alloc(C * F); var W3 = t_alloc(C * F); var W2 = t_alloc(F * C);
+    _bfill(W1, C * F, 22); _bfill(W3, C * F, 23); _bfill(W2, F * C, 24);
+    var fc = t_alloc(Ms * F); var up = t_alloc(Ms * F); var h = t_alloc(Ms * F);
+    var b3 = bench_new("ru_swiglu_fwd 16x768 F=2048");
+    bench_batch_start(b3);
+    i = 0;
+    while (i < 5) { ru_swiglu_fwd(x, W1, 0, W3, 0, W2, 0, fc, up, h, y, Ms, C, F); i = i + 1; }
+    bench_batch_stop(b3, 5);
+    bench_report(b3);
+    var Wg = t_alloc(C * C);
+    _bfill(Wg, C * C, 25);
+    var gs = t_alloc(Ms * C);
+    var b4 = bench_new("ru_attn_gate_fwd 16x768");
+    bench_batch_start(b4);
+    i = 0;
+    while (i < 10) { ru_attn_gate_fwd(x, Wg, gs, y, 0, Ms, C); i = i + 1; }
+    bench_batch_stop(b4, 10);
     bench_report(b4);
     return 0;
 }
@@ -258,6 +315,7 @@ fn main(): i64 {
     bench_core_row();
     bench_head_row();
     bench_leaf_ops();
+    bench_modern();
     bench_model();
     bench_gpt2();
     return 0;

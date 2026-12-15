@@ -32,10 +32,12 @@ include "lib/rosnet.cyr"
 # rupantara domain modules — flat, dependency order.
 #   guard — error codes + overflow-checked size arithmetic (0.5.2)
 # M1: the extracted transformer-forward ops from attn11.
-#   norm  — LayerNorm forward (leaf; f64 + math)
-#   act   — GELU forward (leaf; f64 + math)
-#   attn  — attention core + ru_attn_fwd (rosnet linear_fwd; causal softmax + GQA)
-#   mlp   — MLP forward (linear_fwd -> gelu -> linear_fwd)
+#   norm  — LayerNorm forward, RMSNorm (0.6.2) (leaves; f64 + math)
+#   act   — GELU forward (leaf; f64 + math); sigmoid (0.6.2)
+#   rope  — rotary position embedding (leaf, 0.6.2; f64 + ganita's f64_pow)
+#   attn  — attention core + ru_attn_fwd (rosnet linear_fwd; causal softmax + GQA);
+#           the attention output gate (0.6.2)
+#   mlp   — MLP forward (linear_fwd -> gelu -> linear_fwd); SwiGLU (0.6.2)
 #   embed — token + learned-positional embedding
 #   head  — weight-tied LM head + softmax
 #   blocks— pre-norm block + block-stack model forward (+ version probe, config check)
@@ -43,6 +45,7 @@ include "lib/rosnet.cyr"
 include "src/guard.cyr"
 include "src/norm.cyr"
 include "src/act.cyr"
+include "src/rope.cyr"        # 0.6.2: RoPE, ported from attn11 1.18.1
 include "src/attn.cyr"
 include "src/mlp.cyr"
 include "src/gpu.cyr"         # AGNOS gfx90c f64 projection offload (linear_fwd_gpu; #83, bit-identical)

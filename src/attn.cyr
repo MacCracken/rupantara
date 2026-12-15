@@ -164,7 +164,10 @@ fn _ru_attn_core(Qc, Kc, Vc, Pc, prow, concat, T, C, nh, nkv): i64 {
 # ---- forward (MHA / GQA) ----------------------------------------------------
 # x(T,C) -> out(T,C). Projects Q/K/V, runs the shared core, applies Wo. Bias
 # pointers bq/bk/bv/bo may be 0. pos_kind is carried for signature parity with
-# attn11; only 0 (learned-absolute) is implemented — RoPE (1) is a later increment.
+# attn11; only 0 (learned-absolute) is implemented. RoPE (1) is still rejected here: its
+# base belongs in the config descriptor (0.7.x). Until then a llama-class attention is
+# composed from leaves (0.6.2): the projections, ru_rms_fwd on the head rows for QK-norm,
+# ru_rope_fwd on Q and K, ru_attn_core_fwd, ru_attn_gate_fwd, then Wo.
 # rupantara uses rosnet's linear_fwd directly (attn11's qlinear_fwd is a pure
 # passthrough to it off the ternary path, so this is bit-identical).
 # Returns 0, RU_ERR_ARG() for pos_kind != 0 (through 0.5.1 a RoPE request silently ran
@@ -207,5 +210,28 @@ fn _ru_attn_fwd_lean(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv):
     linear_fwd(x, Wv, bv, Vc, T, C, Ckv);
     _ru_attn_core(Qc, Kc, Vc, 0, prow, concat, T, C, nh, nkv);
     linear_fwd(concat, Wo, bo, out, T, C, C);
+    return 0;
+}
+
+# ---- the attention output gate (0.6.2) ---------------------------------------
+# Ported bit-identical from the gate branch of attn11 1.18.1's attn_fwd_m and
+# attn_fwd_row_m (its --attn-gate): each head output, elementwise, times sigma(x Wg), with
+# x the block's normed input, Wg (C,C) and no bias, applied before Wo. Qiu et al. (2025),
+# "Gated Attention for Large Language Models", arXiv:2505.06708.
+#   gs     = sigmoid(x @ Wg)       (M,C)
+#   concat = concat * gs           in place, the pre-Wo head concatenation
+# cpre, when not 0, receives the ungated concat (M*C), which attn11's backward reads. M = 1
+# with cpre = 0 is attn_fwd_row_m's cached-decode form. A leaf kernel: buffers and dims
+# are trusted; gs must not overlap x or concat.
+fn ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C): i64 {
+    linear_fwd(x, Wg, 0, gs, M, C, C);
+    ru_sigmoid_fwd(gs, gs, M * C);
+    var i = 0;
+    while (i < M * C) {
+        var c0 = load64(concat + i * 8);
+        if (cpre != 0) { store64(cpre + i * 8, c0); }
+        store64(concat + i * 8, f64_mul(c0, load64(gs + i * 8)));
+        i = i + 1;
+    }
     return 0;
 }

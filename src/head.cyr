@@ -47,7 +47,16 @@ fn ru_head_fwd(f, tok_emb, logits, n, C, V): i64 {
 # stability, then normalize. Bit-identical to the probability output of attn11's
 # softmax_xent_fwd (Goodfellow, Bengio, Courville 2016, §4.1/§6.2) — the
 # cross-entropy loss/target half stays in attn11 (training).
+#
+# Cost (0.6.2, Zen 3): 8.6 ms over 8 x 50,257 logits, about 21 ns each, of which the
+# f64_exp builtin (x87 on x86_64) is about 14. That exp is the bit contract, so it stays:
+# a portable exp would be a parity decision with attn11
+# (docs/development/issues/2026-11-09-anukulana-softmax-exp-cost.md). The normalize pass
+# is one f64v_scale over the even prefix, then the odd last element alone: a multiply
+# rounds once either way, so the bits are the scalar loop's, and the softmax is 5.6%
+# faster (9.06 -> 8.56 ms, in one process). probs may alias logits.
 fn ru_softmax_fwd(logits, probs, M, V): i64 {
+    var V2 = V - (V % 2);           # f64v_scale writes whole 2-lane pairs: an even count
     var m = 0;
     while (m < M) {
         var row = logits + m * V * 8;
@@ -69,7 +78,8 @@ fn ru_softmax_fwd(logits, probs, M, V): i64 {
             i = i + 1;
         }
         var inv = f64_div(f64_from(1), sum);
-        i = 0;
+        f64v_scale(prow, prow, inv, V2);
+        i = V2;
         while (i < V) {
             store64(prow + i * 8, f64_mul(load64(prow + i * 8), inv));
             i = i + 1;

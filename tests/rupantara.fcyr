@@ -16,6 +16,13 @@
 #      for bit, the logits rows past n untouched (0.6.0)
 #   P7 ru_gelu_fwd_t on random values: y == ru_gelu_fwd's and t == the tanh a backward
 #      recomputes (x2 = x*x, x3 = x2*x), bit for bit (0.6.1)
+#   P8 the modern-block leaves (0.6.2) == attn11 1.18.1's code (tests/reference.cyr's
+#      _a11_*), bit for bit, on a random shape: ru_rms_fwd, ru_rope_fwd at a random
+#      position (and one random row alone at base 10000 or 500000 == its batch row),
+#      ru_swiglu_fwd with biases or without, ru_attn_gate_fwd
+#   P9 ru_softmax_fwd (f64v_scale normalize, 0.6.2) == the 0.6.1 loop, bit for bit
+# P8 and P9 draw from their own splitmix64 stream, so P1-P7 see exactly the inputs they
+# saw in 0.6.1.
 # 20,000 rounds; the bump heap is rewound each round (alloc_reset), so memory stays
 # flat. Seeded (splitmix64), so a failure reproduces exactly; the failing round and the
 # property are printed. Exit 0 = every property held in every round.
@@ -175,6 +182,90 @@ fn fz_core(round): i64 {
     return 0;
 }
 
+# P8 and P9's stream (seed 0x5EED00000602), swapped in and out around them
+var _fz_rng2 = 0x5EED00000602;
+
+# P8 and P9 on one random shape: rows 1..9, nh 1..6, nkv a divisor of nh, an even hd
+# 2..12, F 1..40, V 1..40
+fn fz_modern(round): i64 {
+    var saved = _cm_rng;
+    _cm_rng = _fz_rng2;
+    var M = 1 + rng_below(9);
+    var nh = 1 + rng_below(6);
+    var nkv = 1;
+    if (rng_below(2) == 0) { nkv = nh; }
+    var hd = 2 * (1 + rng_below(6));
+    var C = nh * hd;
+    var Ckv = nkv * hd;
+    var F = 1 + rng_below(40);
+    # P8 RMSNorm (and QK-norm's head rows: (M*nh, hd))
+    var x = t_alloc(M * C); fill_rng(x, M * C);
+    var g = t_alloc(C); fill_rng(g, C);
+    var y1 = t_alloc(M * C); var y0 = t_alloc(M * C);
+    var r1 = t_alloc(M * nh); var r0 = t_alloc(M * nh);
+    ru_rms_fwd(x, g, y1, r1, M, C, ru_rms_eps());
+    _a11_rms_fwd(x, g, y0, r0, M, C);
+    var d = bits_diff(y1, y0, M * C) + bits_diff(r1, r0, M);
+    ru_rms_fwd(x, g, y1, r1, M * nh, hd, ru_rms_eps());
+    _a11_rms_fwd(x, g, y0, r0, M * nh, hd);
+    d = d + bits_diff(y1, y0, M * C) + bits_diff(r1, r0, M * nh);
+    fz_check(d == 0, round, "P8 ru_rms_fwd != attn11 rms_fwd");
+    # P8 RoPE on K-shaped rows at a random position; one row alone == its batch row
+    var pos0 = rng_below(4096);
+    var K = t_alloc(M * Ckv); fill_rng(K, M * Ckv);
+    var A = t_alloc(M * Ckv); var B = t_alloc(M * Ckv);
+    t_copy(A, K, M * Ckv); t_copy(B, K, M * Ckv);
+    ru_rope_fwd(A, M, pos0, Ckv, nkv, ru_rope_base());
+    _a11_rope_apply_fwd(B, M, pos0, Ckv, nkv);
+    d = bits_diff(A, B, M * Ckv);
+    var base = ru_rope_base();
+    if (rng_below(2) == 0) { base = f64_from(500000); }
+    t_copy(A, K, M * Ckv);
+    ru_rope_fwd(A, M, pos0, Ckv, nkv, base);
+    var r = rng_below(M);
+    var R = t_alloc(Ckv);
+    t_copy(R, K + r * Ckv * 8, Ckv);
+    ru_rope_fwd(R, 1, pos0 + r, Ckv, nkv, base);
+    d = d + bits_diff(R, A + r * Ckv * 8, Ckv);
+    fz_check(d == 0, round, "P8 ru_rope_fwd != attn11 rope_apply_fwd, or a row != its batch row");
+    # P8 SwiGLU, biases on or off
+    var W1 = t_alloc(C * F); fill_rng(W1, C * F);
+    var W3 = t_alloc(C * F); fill_rng(W3, C * F);
+    var W2 = t_alloc(F * C); fill_rng(W2, F * C);
+    var b1 = 0; var b3 = 0; var b2 = 0;
+    if (rng_below(2) == 0) {
+        b1 = t_alloc(F); fill_rng(b1, F);
+        b3 = t_alloc(F); fill_rng(b3, F);
+        b2 = t_alloc(C); fill_rng(b2, C);
+    }
+    var f1 = t_alloc(M * F); var u1 = t_alloc(M * F); var h1 = t_alloc(M * F);
+    var f0 = t_alloc(M * F); var u0 = t_alloc(M * F); var h0 = t_alloc(M * F);
+    ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, f1, u1, h1, y1, M, C, F);
+    _a11_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, f0, u0, h0, y0, M, C, F);
+    d = bits_diff(h1, h0, M * F) + bits_diff(y1, y0, M * C);
+    fz_check(d == 0, round, "P8 ru_swiglu_fwd != attn11 swiglu_fwd");
+    # P8 the attention gate
+    var Wg = t_alloc(C * C); fill_rng(Wg, C * C);
+    var c1 = t_alloc(M * C); fill_rng(c1, M * C);
+    var c0 = t_alloc(M * C); t_copy(c0, c1, M * C);
+    var g1 = t_alloc(M * C); var g0 = t_alloc(M * C);
+    var p1 = t_alloc(M * C); var p0 = t_alloc(M * C);
+    ru_attn_gate_fwd(x, Wg, g1, c1, p1, M, C);
+    _a11_gate(x, Wg, g0, c0, p0, M, C);
+    d = bits_diff(g1, g0, M * C) + bits_diff(c1, c0, M * C) + bits_diff(p1, p0, M * C);
+    fz_check(d == 0, round, "P8 ru_attn_gate_fwd != attn11's gate");
+    # P9 softmax against the 0.6.1 loop, every V % 2
+    var V = 1 + rng_below(40);
+    var lg = t_alloc(M * V); fill_rng(lg, M * V);
+    var q1 = t_alloc(M * V); var q0 = t_alloc(M * V);
+    ru_softmax_fwd(lg, q1, M, V);
+    _ref061_softmax_fwd(lg, q0, M, V);
+    fz_check(bits_diff(q1, q0, M * V) == 0, round, "P9 ru_softmax_fwd != the 0.6.1 loop");
+    _fz_rng2 = _cm_rng;
+    _cm_rng = saved;
+    return 0;
+}
+
 # P5: one malformed field / token / position per round; nothing may be written
 fn fz_reject(round): i64 {
     var cfg = fz_cfg();
@@ -231,7 +322,7 @@ fn fz_reject(round): i64 {
     return 0;
 }
 
-# every round runs P1-P7; the exit code is 1 when any property failed
+# every round runs P1-P9; the exit code is 1 when any property failed
 fn main(): i64 {
     alloc_init();
     var seed = 0x5EED00000502;
@@ -243,11 +334,12 @@ fn main(): i64 {
         fz_model(r);
         fz_core(r);
         fz_reject(r);
+        fz_modern(r);
         r = r + 1;
     }
     _say("rupantara fuzz: ");
     fmt_int(rounds);
-    _say(" rounds x 7 properties, seed 0x5EED00000502, failures: ");
+    _say(" rounds x 9 properties, seeds 0x5EED00000502 / 0x5EED00000602, failures: ");
     fmt_int(_fz_fail);
     _say(_nl);
     if (_fz_fail != 0) { return 1; }

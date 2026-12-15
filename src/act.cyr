@@ -42,3 +42,23 @@ fn _ru_gelu_rows(x, y, t, n): i64 {
     }
     return 0;
 }
+
+# ---- sigmoid (0.6.2) ---------------------------------------------------------
+# Ported bit-identical from attn11 1.18.1 `ops.cyr:sigmoid1` / `sigmoid_fwd`: the
+# two-branch stable logistic, 1/(1 + e^-z) for z >= 0 and e^z/(1 + e^z) below 0, so exp
+# never overflows. SwiGLU's silu (ru_swiglu_fwd) and the attention gate
+# (ru_attn_gate_fwd) run it.
+fn _ru_sigmoid1(z): i64 {
+    if (f64_lt(z, f64_from(0)) == 1) {
+        var ez = f64_exp(z);
+        return f64_div(ez, f64_add(f64_from(1), ez));
+    }
+    return f64_div(f64_from(1), f64_add(f64_from(1), f64_exp(f64_sub(f64_from(0), z))));
+}
+
+# y[i] = sigmoid(x[i]) for i < n (the two-branch form above). A leaf kernel: y may alias x.
+fn ru_sigmoid_fwd(x, y, n): i64 {
+    var i = 0;
+    while (i < n) { store64(y + i * 8, _ru_sigmoid1(load64(x + i * 8))); i = i + 1; }
+    return 0;
+}

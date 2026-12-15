@@ -11,6 +11,10 @@
 #    none of rupantara's offset helpers — compared within a tolerance (its sums run in
 #    a different order). It checks the layout and the head mapping, which the
 #    bit-identity checks above cannot: they compare rupantara with itself.
+# 4. _ref061_softmax_fwd: ru_softmax_fwd as of 0.6.1, before its normalize pass moved
+#    onto f64v_scale (0.6.2).
+# 5. _a11_*: attn11 1.18.1's modern-block forward pieces (RMSNorm, sigmoid, SwiGLU, RoPE,
+#    the attention gate), the parity source for 0.6.2's leaves.
 # Included after src/lib.cyr and tests/common.cyr. Not a suite.
 
 fn _ref051_attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv): i64 {
@@ -386,6 +390,199 @@ fn _naive_model_fwd(V, C, T, nh, nkv, NL, F, bias, params, tokens, logits): i64 
             v = v + 1;
         }
         t = t + 1;
+    }
+    return 0;
+}
+
+# ---- 4. ru_softmax_fwd as of 0.6.1, VERBATIM -------------------------------------
+# 0.6.2 moved its normalize pass onto f64v_scale; tests/tcyr/reference.tcyr and the
+# fuzz harness (P9) hold the new kernel to this loop, bit for bit.
+fn _ref061_softmax_fwd(logits, probs, M, V): i64 {
+    var m = 0;
+    while (m < M) {
+        var row = logits + m * V * 8;
+        var prow = probs + m * V * 8;
+        # max for numerical stability
+        var mx = load64(row);
+        var i = 1;
+        while (i < V) {
+            var lv = load64(row + i * 8);
+            if (f64_gt(lv, mx) == 1) { mx = lv; }
+            i = i + 1;
+        }
+        var sum = f64_from(0);
+        i = 0;
+        while (i < V) {
+            var e = f64_exp(f64_sub(load64(row + i * 8), mx));
+            store64(prow + i * 8, e);
+            sum = f64_add(sum, e);
+            i = i + 1;
+        }
+        var inv = f64_div(f64_from(1), sum);
+        i = 0;
+        while (i < V) {
+            store64(prow + i * 8, f64_mul(load64(prow + i * 8), inv));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# ---- 5. attn11 1.18.1's modern-block forward pieces, VERBATIM (comments trimmed) --
+# From attn11 1.18.1 (2026-12-12): src/ops.cyr rms_fwd, sigmoid1, sigmoid_fwd and
+# swiglu_fwd; src/attn.cyr ROPE_BASE, _rope_unit_cossin, _rope_pow and rope_apply_fwd
+# (its GPU branch removed); and the gate branch of attn_fwd_m / attn_fwd_row_m. Renamed
+# _a11_*; qlinear_fwd is written as linear_fwd, which is what it runs on attn11's CPU,
+# non-ternary path. They are the parity source for 0.6.2's leaves (ru_rms_fwd,
+# ru_sigmoid_fwd, ru_swiglu_fwd, ru_rope_fwd, ru_attn_gate_fwd): tests/tcyr/modern.tcyr
+# and fuzz property P8 hold each leaf to them, bit for bit, until attn11 re-folds onto
+# the leaves. Do not "fix" or tidy them.
+
+fn _a11_rms_fwd(x, gamma, y, rstd, M, C): i64 {
+    var eps = f64_div(f64_from(1), f64_from(100000));
+    var m = 0;
+    while (m < M) {
+        var row = x + m * C * 8;
+        var ss = f64_from(0);
+        var i = 0;
+        while (i < C) { var v = load64(row + i * 8); ss = f64_add(ss, f64_mul(v, v)); i = i + 1; }
+        var rs = f64_div(f64_from(1), f64_sqrt(f64_add(f64_div(ss, f64_from(C)), eps)));
+        store64(rstd + m * 8, rs);
+        i = 0;
+        while (i < C) {
+            store64(y + (m * C + i) * 8, f64_mul(f64_mul(load64(row + i * 8), rs), load64(gamma + i * 8)));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+fn _a11_sigmoid1(z): i64 {
+    if (f64_lt(z, f64_from(0)) == 1) {
+        var ez = f64_exp(z);
+        return f64_div(ez, f64_add(f64_from(1), ez));
+    }
+    return f64_div(f64_from(1), f64_add(f64_from(1), f64_exp(f64_sub(f64_from(0), z))));
+}
+fn _a11_sigmoid_fwd(x, n): i64 {
+    var i = 0;
+    while (i < n) { store64(x + i * 8, _a11_sigmoid1(load64(x + i * 8))); i = i + 1; }
+    return 0;
+}
+
+fn _a11_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, out, M, C, F): i64 {
+    linear_fwd(x, W1, b1, fc, M, C, F);
+    linear_fwd(x, W3, b3, up, M, C, F);
+    var i = 0;
+    while (i < M * F) {
+        var z = load64(fc + i * 8);
+        store64(h + i * 8, f64_mul(f64_mul(z, _a11_sigmoid1(z)), load64(up + i * 8)));
+        i = i + 1;
+    }
+    linear_fwd(h, W2, b2, out, M, F, C);
+    return 0;
+}
+
+fn _a11_ROPE_BASE(): i64 { return f64_from(10000); }
+
+fn _a11_rope_unit_cossin(theta, cout, sout): i64 {
+    var t2 = f64_mul(theta, theta);
+    var one = f64_from(1);
+    var sp = f64_sub(one, f64_div(t2, f64_from(272)));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(210)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(156)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(110)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(72)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(42)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(20)), sp));
+    sp = f64_sub(one, f64_mul(f64_div(t2, f64_from(6)), sp));
+    var sv = f64_mul(theta, sp);
+    var cp = f64_sub(one, f64_div(t2, f64_from(240)));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(182)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(132)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(90)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(56)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(30)), cp));
+    cp = f64_sub(one, f64_mul(f64_div(t2, f64_from(12)), cp));
+    var cv = f64_sub(one, f64_mul(f64_div(t2, f64_from(2)), cp));
+    var nrm = f64_div(one, f64_sqrt(f64_add(f64_mul(cv, cv), f64_mul(sv, sv))));
+    store64(cout, f64_mul(cv, nrm));
+    store64(sout, f64_mul(sv, nrm));
+    return 0;
+}
+
+fn _a11_rope_pow(c0, s0, m, cout, sout): i64 {
+    var rc = f64_from(1); var rs = f64_from(0);
+    var bc = c0; var bs = s0;
+    var e = m;
+    while (e > 0) {
+        if ((e % 2) == 1) {
+            var nrc = f64_sub(f64_mul(rc, bc), f64_mul(rs, bs));
+            var nrs = f64_add(f64_mul(rc, bs), f64_mul(rs, bc));
+            rc = nrc; rs = nrs;
+        }
+        var sbc = f64_sub(f64_mul(bc, bc), f64_mul(bs, bs));
+        var sbs = f64_add(f64_mul(bc, bs), f64_mul(bs, bc));
+        bc = sbc; bs = sbs;
+        e = e / 2;
+    }
+    store64(cout, rc); store64(sout, rs);
+    return 0;
+}
+
+fn _a11_rope_apply_fwd(X, rows, pos0, width, num_heads): i64 {
+    var hd = width / num_heads;
+    var hdp = hd / 2;
+    var base = _a11_ROPE_BASE();
+    var cs[32];
+    var k = 0;
+    while (k < hdp) {
+        var ex = f64_div(f64_from(0 - (2 * k)), f64_from(hd));
+        var th = f64_pow(base, ex);
+        _a11_rope_unit_cossin(th, &cs, &cs + 8);
+        var r = 0;
+        while (r < rows) {
+            _a11_rope_pow(load64(&cs), load64(&cs + 8), pos0 + r, &cs + 16, &cs + 24);
+            var c = load64(&cs + 16); var s = load64(&cs + 24);
+            var h = 0;
+            while (h < num_heads) {
+                var p = X + (r * width + h * hd + 2 * k) * 8;
+                var x0 = load64(p); var x1 = load64(p + 8);
+                store64(p,     f64_sub(f64_mul(x0, c), f64_mul(x1, s)));
+                store64(p + 8, f64_add(f64_mul(x0, s), f64_mul(x1, c)));
+                h = h + 1;
+            }
+            r = r + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# attn_fwd_m's gate branch (T rows, keeping cpre for the backward)
+fn _a11_gate(x, Wg, gs, concat, cpre, T, C): i64 {
+    linear_fwd(x, Wg, 0, gs, T, C, C);
+    _a11_sigmoid_fwd(gs, T * C);
+    var i = 0;
+    while (i < T * C) {
+        var c0 = load64(concat + i * 8);
+        store64(cpre + i * 8, c0);
+        store64(concat + i * 8, f64_mul(c0, load64(gs + i * 8)));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# attn_fwd_row_m's gate branch (one row, no cpre)
+fn _a11_gate_row(x_row, Wg, grow, concat_row, C): i64 {
+    linear_fwd(x_row, Wg, 0, grow, 1, C, C);
+    _a11_sigmoid_fwd(grow, C);
+    var i = 0;
+    while (i < C) {
+        store64(concat_row + i * 8, f64_mul(load64(concat_row + i * 8), load64(grow + i * 8)));
+        i = i + 1;
     }
     return 0;
 }

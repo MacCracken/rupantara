@@ -1,4 +1,4 @@
-# rupantara API (0.6.1)
+# rupantara API (0.6.2)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
@@ -31,10 +31,12 @@ output untouched (the KV cache included) on failure. They are `ru_model_fwd`,
 
 **Leaf kernels** take dims and buffers on trust, as rosnet's kernels do. They
 run no checks, so the inner loops pay nothing. They are `ru_ln_fwd`,
-`ru_gelu_fwd`, `ru_attn_core_fwd`, `ru_attn_core_fwd_row`, `ru_attn_fwd_row`,
-`ru_mlp_fwd`, `ru_embed_fwd`, `ru_head_fwd_row`, `ru_head_fwd`,
-`ru_softmax_fwd`, `ru_block_fwd` and `linear_fwd_gpu`. A caller that builds its
-own forward from these should run `ru_cfg_check` once first.
+`ru_gelu_fwd`, `ru_gelu_fwd_t`, `ru_attn_core_fwd`, `ru_attn_core_fwd_row`,
+`ru_attn_fwd_row`, `ru_mlp_fwd`, `ru_embed_fwd`, `ru_head_fwd_row`,
+`ru_head_fwd`, `ru_softmax_fwd`, `ru_block_fwd`, `linear_fwd_gpu`, and the
+modern-block leaves (`ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd`,
+`ru_sigmoid_fwd`, `ru_attn_gate_fwd`). A caller that builds its own forward from
+these should run `ru_cfg_check` once first.
 
 ## The config
 
@@ -42,6 +44,12 @@ own forward from these should run `ru_cfg_check` once first.
 `i64[8]`: vocabulary, width, context (window length), query heads, K/V heads,
 layers, MLP hidden width, and 0/1 for attention biases. It stores the values as
 given.
+
+**The descriptor is 64 bytes, slots 0–7 in that order.** anukūlana stores those
+8 slots in every checkpoint (an F64 `[8]` tensor named `"cfg"`), and its frozen
+1.x API takes a caller-allocated 64-byte `cfg`. `tests/tcyr/layout.tcyr` checks
+the order and that nothing is written past byte 64. 0.7.x's extensible config
+keeps slots 0–7 meaning what they mean now (see `docs/development/roadmap.md`).
 
 `ru_cfg_check(cfg)` returns 0 or `RU_ERR_CFG`. It requires:
 
@@ -126,8 +134,16 @@ block: ln1_g(C) ln1_b(C) Wq(C*C) Wk(C*Ckv) Wv(C*Ckv) Wo(C*C)
 The output head is weight-tied: `logits = LN_f(x) @ tok_emb^T`.
 
 **Layout helpers.** An importer that fills the buffer locates each field with
-the helpers below. anukūlana already uses them. They are underscore-named, but
-they are part of the layout contract and will not be renamed before v1.0.
+the helpers below. They are underscore-named, but they are part of the layout
+contract and will not be renamed before v1.0.
+
+**anukūlana's consumer set is 29 of them** (counted in its 1.6.1 source,
+`docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md`):
+the 8 slot readers `_cfg_V` to `_cfg_bias` (not `_cfg_Ckv`), `_ru_blk_base`,
+the 12 block offsets `_ru_o_ln1g` to `_ru_o_bproj`, the 4 model pointers, and
+`_bq` / `_bk` / `_bv` / `_bo`. `tests/tcyr/layout.tcyr` calls each by name and
+holds its value to the layout above, so a rename or a moved field fails
+`make test`. 0.7.x decides their public names (`docs/development/roadmap.md`).
 
 - **Config fields:** `_cfg_V`, `_cfg_C`, `_cfg_T`, `_cfg_nh`, `_cfg_nkv`,
   `_cfg_NL`, `_cfg_F`, `_cfg_bias`, `_cfg_Ckv`
@@ -154,10 +170,43 @@ they are part of the layout contract and will not be renamed before v1.0.
 | `ru_mlp_fwd(x, Wfc, bfc, Wproj, bproj, fc, gg, y, M, C, F)` | `gelu(x @ Wfc + bfc) @ Wproj + bproj` |
 | `ru_embed_fwd(tokens, tok_emb, pos_emb, x0, n, C)` | `x0[t] = tok_emb[tokens[t]] + pos_emb[t]` |
 | `ru_head_fwd_row(f_row, tok_emb, logits_row, C, V)` / `ru_head_fwd(f, tok_emb, logits, n, C, V)` | The weight-tied head. |
-| `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. |
+| `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
 | `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
 | `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.5.2 → 502) |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.6.2 → 602) |
+
+## The modern-block leaves (0.6.2)
+
+The llama-class pieces, each ported verbatim from attn11 1.18.1 and held to
+attn11's own code bit for bit (`tests/tcyr/modern.tcyr`, fuzz P8). The why is
+in [ADR 0004](adr/0004-modern-block-leaves.md). They are leaf kernels: no model
+entry selects them yet, because the config fields that would are the 0.7.x
+extensible-config decision. A consumer composes them with the existing leaves.
+
+| Function | Shape / notes |
+|---|---|
+| `ru_rms_fwd(x, gamma, y, rstd, M, C, eps)` | RMSNorm per row: `y = x · rstd · gamma`, `rstd = 1/sqrt(mean(x²) + eps)`, no beta. `eps` is an f64; `ru_rms_eps()` is attn11's 1e-5 (checkpoints also use 1e-6). Writes `rstd(M)` unless `rstd` is 0. `y` may alias `x`. |
+| `ru_rope_fwd(X, rows, pos0, width, nh, base)` | RoPE in place over `X(rows, width)`: row `r` at position `pos0 + r`, `nh` heads of `hd = width/nh`, each **interleaved** pair `(2k, 2k+1)` rotated by `(pos0 + r) · base^(-2k/hd)`. `base` is an f64; `ru_rope_base()` is attn11's 10000 (llama 3: 500000). `hd` should be even, `base >= 1`. One row at `pos0 = pos` is the decode form, bit-identical to the batch row. |
+| `ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)` | `y = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`. `fc`, `up`, `h` are `M·F` scratch. Any bias may be 0. `y` must not overlap the scratch. |
+| `ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C)` | `gs = sigmoid(x Wg)` (`Wg` is C × C, no bias), then `concat *= gs`, before Wo. `cpre`, when not 0, receives the ungated `concat`. |
+| `ru_sigmoid_fwd(x, y, n)` | The two-branch stable sigmoid. `y` may alias `x`. |
+
+**QK-norm** is `ru_rms_fwd` over head rows: a `(T, C)` query block is
+`(T·nh, hd)` rows, so `ru_rms_fwd(q, gq, q, rs, T*nh, hd, eps)` normalizes every
+head with one gain `gq(hd)`. That is attn11's form and Qwen3's. Keys are the
+same over `(T·nkv, hd)`. **The untied head** is `ru_head_fwd(f, W_head, …)`:
+pass the head matrix instead of `tok_emb`.
+
+**A llama-class attention, from leaves.** Project Q, K, V with `linear_fwd`.
+Apply QK-norm if the checkpoint has it, then `ru_rope_fwd` on Q (width C, `nh`
+heads) and on K (width `Ckv`, `nkv` heads). Run `ru_attn_core_fwd` and the
+gate if any. Finish with Wo. For decode, run the same steps on one row at
+`pos0 = pos` and `ru_attn_core_fwd_row` against the cache.
+
+**The RoPE convention.** The pairs are interleaved: Meta's original form and
+attn11's. Hugging Face llama checkpoints store Wq and Wk for the half-split
+("rotate_half") form, so an importer permutes their output rows to match.
+Verify a GGUF file's ordering before relying on it.
 
 ## Numerical reproducibility
 
@@ -170,10 +219,19 @@ they are part of the layout contract and will not be renamed before v1.0.
   The attention dot products and rosnet's `linear_fwd` inherit that. GELU
   matches across the two targets over its whole range. Softmax's `f64_exp`
   differs by at most 1 ulp, in 75 of 801 values of the golden sweep.
+- **The modern-block leaves across targets** (0.6.2). RMSNorm and RoPE are
+  bit-identical on x86_64 and aarch64, RoPE through position 131,071, because
+  its trig is a series and binary powering, not a builtin. SwiGLU and the gate
+  inherit `linear_fwd`'s FMLA difference. The sigmoid differs by at most 2 ulp
+  (37 of 801 sweep values), through `f64_exp`.
+- **RoPE at long positions.** The binary powering lets a rotated pair's squared
+  length drift by about 4.3e-16 × position, relative: 1.7e-12 at 4,000 and
+  5.7e-11 at 131,071. That is attn11's construction, kept for the bits.
 - **The golden gate** (0.6.0). `tests/tcyr/golden.tcyr` holds every
   public forward op to the committed `tests/golden/x86_64.txt` or
-  `tests/golden/aarch64.txt`: 11,550 raw bit patterns per target in 20 cases
-  (0.6.1 appended `ru_gelu_fwd_t`'s output). CI runs it on both targets,
+  `tests/golden/aarch64.txt`: 13,686 raw bit patterns per target in 23 cases
+  (0.6.1 appended `ru_gelu_fwd_t`'s output, 0.6.2 the modern-block leaves and a
+  sigmoid sweep). CI runs it on both targets,
   aarch64 under qemu. A change that moves any bit fails there,
   with the case, the value and both patterns named, until it is reviewed,
   re-blessed with `make golden-bless`, and noted in the CHANGELOG.

@@ -25,3 +25,4 @@ lives only in [`docs/development/state.md`](../development/state.md), never here
 | [0001](0001-rupantara-scope.md) | Accepted | rupantara's scope: the transformer forward, extracted from attn11 |
 | [0002](0002-optimizations-preserve-bits.md) | Accepted | A forward optimization must leave every output bit-identical |
 | [0003](0003-validate-at-model-entries.md) | Accepted | Validate at the model entries; leaf kernels trust their caller |
+| [0004](0004-modern-block-leaves.md) | Accepted | The modern-block leaves: attn11's forms, with checkpoint parameters as arguments |

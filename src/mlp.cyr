@@ -1,7 +1,8 @@
-# @public — position-wise MLP FORWARD (GELU, GPT-2 form). Ported from attn11's
-# inline dense-MLP forward (`src/model.cyr` model_forward: qlinear_fwd -> ru_gelu_fwd
-# -> qlinear_fwd). rupantara uses rosnet's linear_fwd directly (attn11's
-# qlinear_fwd is a passthrough to it off the ternary path — bit-identical).
+# @public — position-wise MLP FORWARD: the GELU MLP (GPT-2) and, since 0.6.2, the SwiGLU
+# MLP (llama-class). ru_mlp_fwd is ported from attn11's inline dense-MLP forward
+# (`src/model.cyr` model_forward: qlinear_fwd -> ru_gelu_fwd -> qlinear_fwd). rupantara
+# uses rosnet's linear_fwd directly (attn11's qlinear_fwd is a passthrough to it off the
+# ternary path — bit-identical).
 #
 #   fc  = x  @ Wfc  + bfc      (M,C) @ (C,F) -> (M,F)
 #   gg  = gelu(fc)             elementwise, M*F
@@ -13,5 +14,31 @@ fn ru_mlp_fwd(x, Wfc, bfc, Wproj, bproj, fc, gg, y, M, C, F): i64 {
     linear_fwd(x, Wfc, bfc, fc, M, C, F);
     ru_gelu_fwd(fc, gg, M * F);
     linear_fwd(gg, Wproj, bproj, y, M, F, C);
+    return 0;
+}
+
+# The SwiGLU MLP (0.6.2), ported bit-identical from attn11 1.18.1 `ops.cyr:swiglu_fwd`
+# (its --mlp swiglu). Shazeer (2020), "GLU Variants Improve Transformer", arXiv:2002.05202.
+#
+#   fc  = x @ W1 + b1          (M,C) @ (C,F) -> (M,F)   the gate branch
+#   up  = x @ W3 + b3          (M,C) @ (C,F) -> (M,F)   the up branch
+#   h   = silu(fc) * up        silu(z) = z * sigmoid(z), elementwise, M*F
+#   y   = h @ W2 + b2          (M,F) @ (F,C) -> (M,C)
+#
+# fc / up / h are caller scratch (M*F f64 each), the values attn11's backward reads. The
+# biases b1, b3 and b2 may be 0: llama has none, attn11 keeps them. F is the checkpoint's
+# hidden width (llama 3 8B: 14336), not attn11's floor(8C/3). A leaf kernel: buffers and
+# dims are trusted; y must not overlap fc, up or h. Row-wise, so M = 1 is the
+# cached-decode form, bit-identical to the batch row.
+fn ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F): i64 {
+    linear_fwd(x, W1, b1, fc, M, C, F);
+    linear_fwd(x, W3, b3, up, M, C, F);
+    var i = 0;
+    while (i < M * F) {
+        var z = load64(fc + i * 8);
+        store64(h + i * 8, f64_mul(f64_mul(z, _ru_sigmoid1(z)), load64(up + i * 8)));
+        i = i + 1;
+    }
+    linear_fwd(h, W2, b2, y, M, F, C);
     return 0;
 }

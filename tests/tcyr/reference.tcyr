@@ -5,7 +5,9 @@
 #     GQA and MQA, T = 1;
 #   - _ru_add_rows == the scalar loop, bit for bit, at every n % 2 and when aliased;
 #   - ru_model_fwd == an independent plain-loop forward within 1e-9 (relative), which
-#     checks the packed layout and the GQA head map against the documented layout.
+#     checks the packed layout and the GQA head map against the documented layout;
+#   - ru_softmax_fwd (its normalize pass on f64v_scale since 0.6.2) == the 0.6.1 loop,
+#     bit for bit, at every V % 2, GPT-2's vocabulary, several rows, and in place.
 include "src/lib.cyr"
 include "lib/assert.cyr"
 include "tests/common.cyr"
@@ -126,11 +128,36 @@ fn test_model_vs_naive(): i64 {
     return 0;
 }
 
+# ru_softmax_fwd vs the 0.6.1 loop on M random rows of V, out of place and in place
+# (probs == logits). Returns the differing values.
+fn _softmax_diffs(M, V): i64 {
+    var lg = t_alloc(M * V);
+    fill_rng(lg, M * V);
+    var p1 = t_alloc(M * V);
+    var p0 = t_alloc(M * V);
+    ru_softmax_fwd(lg, p1, M, V);
+    _ref061_softmax_fwd(lg, p0, M, V);
+    var d = bits_diff(p1, p0, M * V);
+    ru_softmax_fwd(lg, lg, M, V);
+    return d + bits_diff(lg, p0, M * V);
+}
+
+fn test_softmax_bits(): i64 {
+    rng_seed64(22);
+    var d = 0;
+    var V = 1;
+    while (V <= 9) { d = d + _softmax_diffs(3, V); V = V + 1; }
+    assert_eq(d, 0, "ru_softmax_fwd == the 0.6.1 loop (V = 1..9, 3 rows, aliased and not)");
+    assert_eq(_softmax_diffs(2, 50257), 0, "ru_softmax_fwd == the 0.6.1 loop (2 x 50257, GPT-2's vocabulary)");
+    return 0;
+}
+
 # runs the suite; the exit code is the failure count
 fn main(): i64 {
     alloc_init();
     test_core_bits();
     test_add_rows_bits();
+    test_softmax_bits();
     test_model_vs_naive();
     return assert_summary();
 }
