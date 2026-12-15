@@ -28,3 +28,6 @@ lives only in [`docs/development/state.md`](../development/state.md), never here
 | [0004](0004-modern-block-leaves.md) | Accepted | The modern-block leaves: attn11's forms, with checkpoint parameters as arguments |
 | [0005](0005-extensible-config-descriptor.md) | Accepted | An extensible config descriptor: an opt-in 24-slot form behind a marker in slot 7 |
 | [0006](0006-public-layout-names.md) | Accepted | Public names for the layout helpers; the underscore names stay as aliases through 1.x |
+| [0007](0007-allocating-entries-stay.md) | Accepted | The allocating model entries stay, as a documented one-shot convenience |
+| [0008](0008-gpu-path-outside-frozen-surface.md) | Accepted | The GPU path stays in the main bundle, outside the 1.x promise |
+| [0009](0009-reproducibility-promise.md) | Accepted | The reproducibility promise: bits are keyed by release, cyrius pin and target |

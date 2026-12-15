@@ -48,7 +48,8 @@ ids and the decode positions.
   entries, which allocate nothing.
 - **Concurrency.** The forward entries keep no global state and are reentrant
   on distinct buffers. `linear_fwd_gpu` is not reentrant, because its tile
-  scratch is module-global.
+  scratch is module-global. It is experimental, outside the 1.x promise
+  (ADR 0008), and no rupantara entry calls it.
 
 ## Audits
 

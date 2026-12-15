@@ -1,5 +1,10 @@
 # src/gpu.cyr — rupantara GPU offload of the f64 projection matmul (AGNOS gfx90c).
 #
+# EXPERIMENTAL: linear_fwd_gpu is outside the 1.x stability promise (ADR 0008). Its
+# signature, its return value and the shapes it offloads may change in a minor release.
+# It stays in the main bundle because attn11's AGNOS build calls it, and it needs no
+# dependency. No rupantara entry calls it.
+#
 # linear_fwd_gpu(x, W, b, y, M, K, N) is a BIT-IDENTICAL peer of rosnet linear_fwd that runs the matmul on the
 # AMD Cezanne gfx90c shader cores via the agnos ring-3 syscall #83 (gpu_dispatch_f64), one 8x8x8 tile per
 # call, gathering the strided sub-blocks on the CPU side and accumulating nothing across tiles (single k-tile).

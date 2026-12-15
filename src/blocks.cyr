@@ -14,14 +14,14 @@
 # inference forward (attn11's dropout is the identity in eval, so bit-identical).
 # The descriptor and the layout are documented below and in docs/api.md.
 
-# Packed version int: major*10000 + minor*100 + patch (0.7.0 -> 700).
+# Packed version int: major*10000 + minor*100 + patch (0.7.1 -> 701).
 # NOTE: this constant sat at 400 through the whole of 0.4.1 — the 0.4.1 cut moved VERSION
 # and the CHANGELOG but not this function, and tests/tcyr/smoke.tcyr asserted the stale
 # value with a message naming 0.4.0, so the gate confirmed the bug instead of catching it.
 # It drifted again through 0.4.3 (still 402). CI's docs job now checks it against VERSION.
 # Bump BOTH on every cut.
 fn rupantara_version(): i64 {
-    return 700;
+    return 701;
 }
 
 # ---- the config descriptor (ADR 0005) -------------------------------------------
@@ -639,8 +639,9 @@ fn ru_model_fwd_n_s(cfg, params, tokens, n, logits, probs, scratch): i64 {
 }
 
 # The variable-length forward, as ru_model_fwd_n_s, but ALLOCATING its scratch (one
-# t_alloc sized for n rows per call), which the bump allocator never frees: a caller
-# that runs the forward repeatedly should use ru_model_fwd_n_s with one reused block.
+# t_alloc sized for n rows per call), which the bump allocator never frees: the one-shot
+# convenience (ADR 0007). A caller that runs the forward repeatedly should use
+# ru_model_fwd_n_s with one reused block.
 fn ru_model_fwd_n(cfg, params, tokens, n, logits, probs): i64 {
     var rc = _ru_model_args(cfg, params, tokens, n, logits);
     if (rc != 0) { return rc; }
@@ -664,8 +665,8 @@ fn ru_model_fwd_s(cfg, params, tokens, logits, probs, scratch): i64 {
 # softmax. Mirrors attn11's model_forward with dropout off — bit-identical logits given
 # identical packed params + tokens. Returns as ru_model_fwd_s does. ALLOCATES its scratch
 # (one t_alloc of ru_model_scratch_count(cfg) f64 per call; through 0.5.1, fifteen) and
-# the bump allocator never frees it: a caller that runs the forward repeatedly should use
-# ru_model_fwd_s with one reused scratch block instead.
+# the bump allocator never frees it: the one-shot convenience (ADR 0007). A caller that
+# runs the forward repeatedly should use ru_model_fwd_s with one reused scratch block.
 fn ru_model_fwd(cfg, params, tokens, logits, probs): i64 {
     if (cfg == 0) { return RU_ERR_CFG(); }
     return ru_model_fwd_n(cfg, params, tokens, ru_cfg_t(cfg), logits, probs);

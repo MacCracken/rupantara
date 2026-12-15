@@ -1,4 +1,4 @@
-# rupantara API (0.7.0)
+# rupantara API (0.7.1)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
@@ -143,8 +143,11 @@ attn11's backward reads it.
 | `ru_model_fwd_row_s(cfg, params, tok, pos, kv, logits, scratch)` | The same on caller scratch. Bit-identical. |
 | `ru_argmax(logits, V)` | Greedy next token. A tie goes to the lowest index. A NaN past index 0 never wins, and a NaN at index 0 stays the answer. Returns `RU_ERR_ARG` for `V < 1`. |
 
-**Use the `_s` entries in loops.** rosnet's allocator is a bump allocator and
-never frees. `ru_model_fwd_row` leaves its scratch behind on every token:
+**Use the `_s` entries in loops.** The allocating entries are the one-shot
+convenience, and they stay in the 1.x surface as that
+([ADR 0007](adr/0007-allocating-entries-stay.md)). Each call allocates what its
+`_s` twin's caller would, and gives the same bits and codes. rosnet's allocator
+is a bump allocator and never frees. `ru_model_fwd_row` leaves its scratch behind on every token:
 measured, 106.5 MB of heap over 1,000 decode steps at GPT-2 widths (C = 768,
 F = 3072), against 0 bytes for `ru_model_fwd_row_s`. Allocate one scratch block
 and one KV cache, and reuse them for the whole sequence. The scratch needs no
@@ -243,8 +246,8 @@ holds its value to the layout above, so a rename or a moved field fails
 | `ru_head_fwd_row(f_row, tok_emb, logits_row, C, V)` / `ru_head_fwd(f, tok_emb, logits, n, C, V)` | The weight-tied head. |
 | `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
 | `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
-| `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.7.0 → 700) |
+| `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.7.1 → 701) |
 
 ## The modern-block leaves (0.6.2)
 
@@ -290,35 +293,62 @@ Verify a GGUF file's ordering before relying on it.
 
 ## Numerical reproducibility
 
-- **Same toolchain, same target:** bit-identical. That covers batch against
-  cached decode, the `_s` entries against the allocating ones, and 0.5.2
-  against 0.5.1. attn11's parity test (`ru_model_fwd` against `model_forward`)
-  compiles both sides in one binary with one toolchain.
-- **x86_64 against aarch64:** not bit-identical. cyrius fuses the packed
-  multiply-add on aarch64 (FMLA), and on x86_64 it is `mulpd` then `addpd`.
-  The attention dot products and rosnet's `linear_fwd` inherit that. GELU
-  matches across the two targets over its whole range. Softmax's `f64_exp`
-  differs by at most 1 ulp, in 75 of 801 values of the golden sweep.
-- **The modern-block leaves across targets** (0.6.2). RMSNorm and RoPE are
-  bit-identical on x86_64 and aarch64, RoPE through position 131,071, because
-  its trig is a series and binary powering, not a builtin. SwiGLU and the gate
-  inherit `linear_fwd`'s FMLA difference. The sigmoid differs by at most 2 ulp
-  (37 of 801 sweep values), through `f64_exp`.
+An output is a function of its inputs and of three keys: the rupantara release,
+the cyrius pin and the target. The 1.x policy is
+[ADR 0009](adr/0009-reproducibility-promise.md).
+
+- **Same release, pin and target: bit-identical, always.** That covers:
+  - every run;
+  - batch against cached decode;
+  - the `_s` entries against the allocating ones;
+  - a prefix against its rows;
+  - an extended descriptor at its defaults against a plain one.
+- **Across releases at the same pin and target:**
+  - **A patch release moves no existing output.**
+  - **A minor release may**, only for a reviewed numerical change (an accuracy or
+    correctness fix, or a pin bump that moves bits). It is named in the CHANGELOG
+    under "Numerical changes", with the cases, the count and the largest ulp and
+    relative difference.
+  - **Optimizations never move bits** (ADR 0002).
+- **Across cyrius pins:** not promised. A pin bump runs the golden gate at the
+  new pin on both targets, and any move is a numerical change. cyrius **6.6.13**
+  replaced `f64_tanh` (ganita 1.2.11) with fdlibm's `expm1` form, an accuracy
+  fix. GELU therefore differs by up to 2 ulp between builds on cyrius ≤ 6.6.12
+  and ≥ 6.6.13, and model outputs by up to about 3e-13 relative. Nothing else in
+  the forward moved: `f64_exp`, LayerNorm, softmax and `linear_fwd` are
+  bit-identical from 6.6.2 through 6.7.18. Measured 2026-11-09: 0.5.1 built at
+  6.6.2 against 6.7.18.
+- **Across targets (x86_64 and aarch64): not promised; each has its own golden
+  file.**
+  - **What differs:**
+    - **Packed multiply-add:** cyrius fuses it on aarch64 (FMLA), while x86_64
+      runs `mulpd` then `addpd`. The attention dot products and rosnet's
+      `linear_fwd` inherit that, and so SwiGLU and the gate inherit it.
+    - **`f64_exp`:** it differs by at most 1 ulp, in 75 of 801 values of the
+      golden softmax sweep. The sigmoid differs by at most 2 ulp (37 of 801).
+  - **What matches,** observed and not promised:
+    - **GELU,** over its whole range.
+    - **RMSNorm.**
+    - **RoPE,** through position 131,071, because its trig is a series and binary
+      powering, not a builtin.
+- **attn11 parity at any shared pin.** `ru_model_fwd` equals attn11's
+  `model_forward` bit for bit when both are built with one toolchain: attn11's
+  `test_rupantara_parity`, and `tests/tcyr/arch.tcyr` for the modern block.
 - **RoPE at long positions.** The binary powering lets a rotated pair's squared
   length drift by about 4.3e-16 × position, relative: 1.7e-12 at 4,000 and
   5.7e-11 at 131,071. That is attn11's construction, kept for the bits.
-- **The golden gate** (0.6.0). `tests/tcyr/golden.tcyr` holds every
-  public forward op to the committed `tests/golden/x86_64.txt` or
-  `tests/golden/aarch64.txt`: 13,686 raw bit patterns per target in 23 cases
-  (0.6.1 appended `ru_gelu_fwd_t`'s output, 0.6.2 the modern-block leaves and a
-  sigmoid sweep). CI runs it on both targets,
-  aarch64 under qemu. A change that moves any bit fails there,
-  with the case, the value and both patterns named, until it is reviewed,
-  re-blessed with `make golden-bless`, and noted in the CHANGELOG.
-- **Across cyrius pins:** cyrius **6.6.13** replaced `f64_tanh` (ganita
-  1.2.11) with fdlibm's `expm1` form, an accuracy fix. GELU therefore differs
-  by up to 2 ulp between builds on cyrius ≤ 6.6.12 and ≥ 6.6.13, and model
-  outputs by up to about 3e-13 relative. Nothing else in the forward moved:
-  `f64_exp`, LayerNorm, softmax and `linear_fwd` are bit-identical from 6.6.2
-  through 6.7.18. Measured 2026-11-09: 0.5.1 built at 6.6.2 against 6.7.18.
+- **The golden gate** (0.6.0). `tests/tcyr/golden.tcyr` holds every public
+  forward op to the committed `tests/golden/x86_64.txt` or
+  `tests/golden/aarch64.txt`: 14,514 raw bit patterns per target in 27 cases.
+  - **What grew it:**
+    - 0.6.1 appended `ru_gelu_fwd_t`'s output;
+    - 0.6.2 appended the modern-block leaves and a sigmoid sweep;
+    - 0.7.0 appended the model forward under extended descriptors.
+  - **CI** runs it on both targets, aarch64 under qemu.
+  - **A change that moves any bit fails there,** naming the case, the value and both
+    patterns.
+  - **Re-blessing** is the maintainer's: `make golden-bless` writes both targets
+    in the same change, and `make golden-diff` classifies the change against the
+    committed dumps. It reports append-only, or names every moved case, which must
+    be the ones the CHANGELOG names.
 - **Precision:** the whole forward is f64. There is no f32 or mixed path.

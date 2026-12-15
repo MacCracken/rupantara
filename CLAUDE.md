@@ -31,7 +31,9 @@ without depending on attn11-the-binary. Pure Cyrius. GPL-3.0-only.
   parity contract. Gate a kernel change with the oracles in `tests/reference.cyr`
   and the committed golden gate (`tests/tcyr/golden.tcyr` against
   `tests/golden/<target>.txt`). `make golden-bless` only for a reviewed
-  numerical change, named in the CHANGELOG.
+  numerical change, named in the CHANGELOG; `make golden-diff` then classifies
+  it against HEAD (append-only, or the moved cases). Patch releases move no
+  existing output (ADR 0009).
 - **Model entries validate, leaf kernels trust** (ADR 0003). The error codes are
   functions (`RU_ERR_*()`), not `const`, so the bundle compiles on pre-6.7 cyrius.
 - anukūlana calls the underscore layout helpers (`_cfg_*`, `_ru_o_*`, `_p_*`,

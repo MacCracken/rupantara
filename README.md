@@ -51,6 +51,13 @@ bit-identical to attn11's own, and decode is bit-identical to the batch forward.
 The 64-byte GPT-2 descriptor is unchanged. Every layout helper also gains a
 public `ru_` name, with the old underscore names kept as aliases.
 
+0.7.1 completes 0.7.x's decisions, with no change to any output or signature.
+- **The allocating entries** stay, as the one-shot convenience.
+- **`linear_fwd_gpu`** is experimental, outside the 1.x promise.
+- **The reproducibility promise** keys bits by release, cyrius pin and target,
+  and a patch release moves no existing output. `make golden-diff` reviews a
+  re-bless.
+
 **331 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
 and 22 benchmarks.
 Start with [`docs/api.md`](docs/api.md). See also
@@ -68,7 +75,7 @@ bit-identical** to attn11's `model_forward` on identical params
 per-layer K/V caches + `ru_argmax` greedy next-token. See
 [`docs/development/roadmap.md`](docs/development/roadmap.md) +
 [`docs/development/refold-plan.md`](docs/development/refold-plan.md). The Cyrius
-pin is in `cyrius.cyml` (6.7.18 as of 0.7.0).
+pin is in `cyrius.cyml` (6.7.18 as of 0.7.1).
 
 ## Build & test
 

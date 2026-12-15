@@ -1,9 +1,17 @@
 # rupantara — Current State
 
-> **Last refresh**: 2026-12-15 (0.7.0) | **Cadence**: every release.
+> **Last refresh**: 2026-12-15 (0.7.1) | **Cadence**: every release.
 > `CLAUDE.md` is preferences/process; this file is volatile state.
 
 ## Version
+
+**0.7.1 (2026-12-15):** the last three 0.7.x decisions, as Accepted ADRs.
+- **0007:** the allocating entries stay as the one-shot convenience.
+- **0008:** `linear_fwd_gpu` stays in the main bundle, outside the 1.x promise.
+- **0009:** the reproducibility promise, keyed by release, cyrius pin and target,
+  with the new `make golden-diff` for reviewing a re-bless.
+
+No output, signature or behaviour changed.
 
 **0.7.0 (2026-12-15):** the two 0.7.x items behind the filed issues.
 
@@ -185,9 +193,10 @@ Open from 0.6.2 (each needs the maintainer's go):
   (eps `ru_rms_eps()`), `ru_rope_fwd` (base `ru_rope_base()`), `ru_swiglu_fwd`
   and `ru_attn_gate_fwd`. rupantara's `modern` suite already holds each to
   attn11 1.18.1's code, bit for bit.
-Open from 0.7.0 (each needs the maintainer's go):
+Open from 0.7.x (each needs the maintainer's go):
 
-- **Both consumers: move `[deps.rupantara]` to 0.7.0.** It is additive over
+
+- **Both consumers: move `[deps.rupantara]` to 0.7.1.** It is additive over
   0.6.1: nothing they call changed, and every output keeps its bits.
 
 - **attn11: add modern configs to `test_rupantara_parity`** once it re-folds.
@@ -201,6 +210,6 @@ Open from 0.7.0 (each needs the maintainer's go):
 
 [`roadmap.md`](roadmap.md) plans 0.6 → 1.0. **0.6.x is complete**: rupantara
 0.6.0 and 0.6.1, with both consumers moved (attn11 1.15.3, anukūlana 1.5.1).
-**0.7.x is under way.** 0.7.0 shipped the extensible config and the public
-layout names. Remaining: the allocating entries, the GPU path and the
-reproducibility promise. 0.8.x is the freeze candidate.
+**0.7.x is complete.** 0.7.0 shipped the extensible config and the public layout
+names, and 0.7.1 the other three decisions (ADRs 0007–0009, all Accepted). Next is **0.8.x**, the freeze candidate:
+`STABILITY.md`, a re-audit of what 0.6–0.7 added, and `1.0.0-rc` tags.

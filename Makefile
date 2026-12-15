@@ -4,6 +4,7 @@
 #   make test    — CPU test suites (tests/tcyr/*.tcyr; the golden gate among them)
 #   make test-aarch64 — every suite cross-built for aarch64, run under qemu-aarch64
 #   make golden-bless — rewrite tests/golden/*.txt after a reviewed numerical change
+#   make golden-diff  — classify the golden change against HEAD: append-only or moved
 #   make fuzz    — seeded property fuzzing (tests/rupantara.fcyr; exit 1 = a property failed)
 #   make bench   — benchmarks (tests/rupantara.bcyr); scripts/bench-history.sh records them
 #   make dist    — regenerate dist/rupantara.cyr via `cyrius distlib`
@@ -42,6 +43,20 @@ test-aarch64: check-lib-wiring
 		$(CYRIUS) build --aarch64 $$f build/$${n}_a64 > /dev/null || exit 1; \
 		echo "== $$n"; qemu-aarch64 build/$${n}_a64 || exit 1; \
 	done
+
+# Classify the working tree's golden dumps against the committed (HEAD) ones, per case:
+# append-only (exit 0) or a numerical change (exit 1: values moved or removed), for the
+# reproducibility policy (docs/adr/0009-reproducibility-promise.md). Run it after
+# `make golden-bless`, before committing; the moved cases must be the ones the CHANGELOG
+# names under "Numerical changes".
+.PHONY: golden-diff
+golden-diff:
+	@mkdir -p build
+	@rc=0; for t in x86_64 aarch64; do \
+		echo "== $$t (HEAD -> working tree)"; \
+		git show HEAD:tests/golden/$$t.txt > build/golden-$$t.head.txt || exit 2; \
+		scripts/golden-diff.sh build/golden-$$t.head.txt tests/golden/$$t.txt || rc=1; \
+	done; exit $$rc
 
 # Rewrite tests/golden/{x86_64,aarch64}.txt from the current tree. Only after review:
 # a moved bit is a numerical change (ADR 0002), so name it in the CHANGELOG, and check

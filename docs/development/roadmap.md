@@ -7,7 +7,7 @@
 > training, not tensors, not the importer. Pre-1.0: surface may move, no freeze
 > until v1.0.
 
-## Where it stands (0.7.0)
+## Where it stands (0.7.1)
 
 The GPT-2-shaped forward and KV-cache decode are done. That covers MHA/GQA/MQA
 attention, the GELU MLP, LayerNorm, learned positions and the weight-tied head.
@@ -39,7 +39,8 @@ Every existing output keeps its bits.
 
 0.7.0 shipped the two 0.7.x items behind the filed issues: the extensible
 config, which lets the model entries run the llama-class block, and public names
-for the layout helpers.
+for the layout helpers. 0.7.1 recorded the other three decisions: the allocating
+entries, the GPU path, and the reproducibility promise. 0.7.x is complete.
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 
@@ -122,22 +123,39 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
   kept through 1.x. `tests/tcyr/layout.tcyr` holds each pair equal.
   **⚠ Cross-repo, anukūlana:** move to the public names in the release that
   adopts 0.7.x.
-- **The allocating entries.** `ru_model_fwd` and `ru_model_fwd_row` allocate
-  on every call from an allocator that never frees. Keep them as a documented
-  convenience, or deprecate them in favour of the `_s` entries.
-- **Where the GPU path lives.** `linear_fwd_gpu` is AGNOS-only, not reentrant,
-  bit-identical only on x86_64, and ships in the main bundle. Either move it to
-  a `[lib.gpu]` profile (`dist/rupantara-gpu.cyr`, rosnet's split) or mark it
-  outside the frozen surface.
-- **The reproducibility promise.** Decide what 1.x guarantees:
-  - across cyrius pins (the 6.6.13 `tanh` change moved GELU by up to 2 ulp);
-  - across targets (aarch64's fused FMLA);
-  - who re-blesses the golden gate, and when.
+- **✅ The allocating entries** (0.7.1,
+  [ADR 0007](../adr/0007-allocating-entries-stay.md), Accepted). `ru_model_fwd`,
+  `ru_model_fwd_n` and `ru_model_fwd_row` stay in the 1.x surface, unchanged, as
+  the documented one-shot convenience. The `_s` twins are the path for loops.
+  Both consumers call them in one-shot ways, so nothing migrates.
+- **✅ Where the GPU path lives** (0.7.1,
+  [ADR 0008](../adr/0008-gpu-path-outside-frozen-surface.md), Accepted).
+  `linear_fwd_gpu` stays in the main bundle and is **outside the 1.x promise**:
+  experimental, free to change in a minor release.
+  - **Why no `[lib.gpu]` profile:** rosnet's reason for one, a dependency that
+    contaminates the CPU bundle, does not apply. A split would break attn11's
+    AGNOS build.
+  - **Later:** a move to a profile stays open, as a non-breaking change.
+- **✅ The reproducibility promise** (0.7.1,
+  [ADR 0009](../adr/0009-reproducibility-promise.md), Accepted). Bits are keyed
+  by the release, the cyrius pin and the target.
+  - **Same key: bit-identical, always.**
+  - **Releases:** a patch moves no existing output. A minor release may, for a
+    reviewed numerical change the CHANGELOG names.
+  - **Pins and targets:** no promise. Each target keeps its own dump, and each pin
+    bump runs the gate.
+  - **attn11 parity:** at any shared pin.
+  - **Re-blessing:** the maintainer's, reviewed with the new `make golden-diff`
+    (append-only, or the moved cases).
 - **Acceptance:** each decision is recorded (an ADR or `docs/api.md`) and the
-  consumers are migrated. The two ADRs above are Accepted.
+  consumers are migrated.
+  - ADRs 0005 to 0009 are all Accepted.
+  - The three new decisions change nothing a consumer calls, so none needs to
+    migrate.
+  - **⚠ Cross-repo** (the maintainer's go): attn11's parity test gains modern
+    configs when it re-folds, and anukūlana moves to the public names.
 
-**Remaining in 0.7.x:** the allocating entries, the GPU path and the
-reproducibility promise.
+**0.7.x is complete** (2026-12-15): every decision is recorded and accepted. Next is 0.8.x.
 
 ## 0.8.x — freeze candidate
 

@@ -106,9 +106,9 @@ fn ru_model_fwd_row_s(cfg, params, tok, pos, kv, logits, scratch): i64 {
 
 # One decode step, as ru_model_fwd_row_s, but ALLOCATING its row scratch (one t_alloc
 # of ru_decode_scratch_count(cfg) f64 per call; through 0.5.1, seventeen), which the
-# bump allocator never frees — a generation loop grows the heap every token. A caller
-# that decodes more than a few tokens should allocate one scratch block and call
-# ru_model_fwd_row_s instead.
+# bump allocator never frees — a generation loop grows the heap every token. The one-shot
+# convenience (ADR 0007): a caller that decodes more than a few tokens should allocate
+# one scratch block and call ru_model_fwd_row_s instead.
 fn ru_model_fwd_row(cfg, params, tok, pos, kv, logits): i64 {
     var rc = _ru_decode_args(cfg, params, tok, pos, kv, logits);
     if (rc != 0) { return rc; }

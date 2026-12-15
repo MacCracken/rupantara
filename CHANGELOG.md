@@ -6,6 +6,53 @@ surface is still moving, no API freeze until v1.0).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
+The last three 0.7.x decisions, which complete 0.7.x: the allocating entries, where the
+GPU path lives, and the reproducibility promise. No output, signature or behaviour
+changes: a patch release under ADR 0009, and `make golden-diff` reports it append-only.
+
+### Added
+
+- **`make golden-diff`** and **`scripts/golden-diff.sh OLD NEW`.** They classify a
+  golden-dump change case by case:
+  - **values moved:** the same index, a different 64-bit pattern;
+  - **values appended:** past a case's old end, or a new case;
+  - **values removed.**
+
+  It exits 0 for an append-only change and 1 for a numerical change, naming every moved
+  case and its first moved value. `make golden-diff` compares the working tree's dumps on
+  both targets with the committed (HEAD) ones, for reviewing a re-bless (ADR 0009).
+  Checked on the real dumps: 0.6.1 → now and 0.6.2 → now are append-only (2,964 and 828
+  values). A planted moved value and a dropped case are reported, with exit 1.
+
+### Docs
+
+- **ADR 0007, the allocating entries** (Accepted). `ru_model_fwd`, `ru_model_fwd_n` and
+  `ru_model_fwd_row` stay in the 1.x surface, unchanged, as the documented one-shot
+  convenience. Their contract, and the guidance to use the `_s` twins in loops, are in
+  `docs/api.md` and on each entry.
+- **ADR 0008, the GPU path** (Accepted). `linear_fwd_gpu` stays in the main bundle,
+  marked experimental and outside the 1.x promise.
+  - **Why no `[lib.gpu]` profile:** rosnet split its GPU path because of a dependency,
+    which rupantara's lacks. A split would break attn11's AGNOS build.
+  - **Where it is marked:** `src/gpu.cyr`, `docs/api.md` and `SECURITY.md`.
+- **ADR 0009, the reproducibility promise** (Accepted).
+  - **Same key, same bits:** bit-identical for the same release, cyrius pin and target.
+  - **Patch releases** move no existing output.
+  - **Minor releases** may move one only for a reviewed numerical change, named in the
+    CHANGELOG under "Numerical changes".
+  - **Optimizations** never move bits.
+  - **Pins and targets:** no promise across them.
+  - **attn11 parity** at any shared pin.
+  - **Re-blessing** is the maintainer's, reviewed with `make golden-diff`.
+
+  `docs/api.md`'s reproducibility section now states the policy.
+- **`docs/api.md`'s golden-gate figures are corrected** to 14,514 values in 27 cases. The
+  0.7.0 cut left them at 0.6.2's 13,686 in 23.
+- **`roadmap.md`** marks all five 0.7.x items done, with ADRs 0005–0009 accepted:
+  0.7.x is complete.
+
 ## [0.7.0] - 2026-12-15
 
 0.7.x begins with the two items behind the filed issues: the extensible config, which
