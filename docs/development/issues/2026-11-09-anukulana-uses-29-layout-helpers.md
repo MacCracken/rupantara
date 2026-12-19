@@ -84,3 +84,15 @@ public names, with the underscore names kept as aliases through 1.x.
   - a 64-byte `cfg` never read past;
   - an additive, opt-in 24-slot form behind a marker in slot 7, sized by `ru_cfg_slots()`;
   - every value f64-exact.
+
+## anukūlana's side (2026-12-15)
+
+anukūlana declares rupantara **0.7.1** (its 1.7.0, 2026-12-15) and calls only the public names.
+- **The rename:** all 233 calls to the 29 underscore helpers, in 10 source files and 6 test files,
+  done mechanically by whole identifier from the alias table in `dist/rupantara.cyr`.
+- **Its suites:** 691 passed on x86_64 and under qemu-aarch64.
+- **Its real-checkpoint commands:** identical to anukūlana 1.6.2 on 0.6.1, all 14 on GPT-2,
+  including the HF-fidelity gate. The tula files they write are byte-identical apart from the
+  `anukulana.version` they record (1.7.0).
+
+The aliases stay rupantara's 1.x promise, but its one known consumer no longer calls them.

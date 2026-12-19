@@ -5,7 +5,9 @@
 - **0.7.0:** the descriptor fields and the model entries.
   - ADR 0005 is Accepted.
   - The forward is bit-identical to attn11 1.18.1's `model_forward`.
-- **Open, cross-repo:** attn11's re-fold and parity test, and anukūlana's llama import.
+- **attn11's re-fold and parity test: done** (2026-12-15, attn11 1.18.2, its bite 2a.8). See
+  *attn11's side* at the end.
+- **Open, cross-repo:** anukūlana's llama import.
 
 See *Resolution* and *Resolution, continued* at the end.
 **Placement:** the descriptor fields belong to **0.7.x** ("An extensible config"). The leaves can land
@@ -228,3 +230,20 @@ attn11's construction, documented in `src/rope.cyr` and `docs/api.md`.
 4. **anukūlana's llama import:** unblocked on rupantara's side. Its importer allocates
    `ru_cfg_slots()` i64, permutes Hugging Face Wq/Wk rows for interleaved RoPE, and writes zeros
    into the bias slots.
+
+## attn11's side (2026-12-15)
+
+attn11 declares rupantara **0.7.1** (its 1.18.2, bite 2a.8), and its modern-block CPU forward runs
+`ru_rms_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd` and `ru_rope_fwd`. Its backward stays local.
+
+- **attn11's outputs:** byte-identical to 1.18.1, with and without the flags (a 72-artifact golden
+  comparison against the 1.18.1 binary).
+- **attn11's suite:** 1453 on x86_64 and 1446 on aarch64.
+- **The parity test (step 3 above):** `test_rupantara_parity` runs 8 modern configurations, the
+  same 8 as `arch`'s `test_vs_attn11`. It holds `ru_model_fwd` on an extended descriptor to
+  attn11's own `model_forward`, bit for bit. The weights are attn11's real `g_params`, set to a
+  fixed pattern, and under RoPE the copy skips `pos_emb`. That makes it an external check on the
+  `_a11_model_fwd_m` oracle's layout as well as on the arithmetic.
+
+Record: attn11 `docs/development/issues/2026-12-12-rupantara-modern-block-forward-leaves.md`,
+*Resolution*.
