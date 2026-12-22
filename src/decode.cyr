@@ -2,8 +2,9 @@
 # Process ONE token at window position `pos` against per-layer K/V caches, append
 # this position's K/V, and produce its logits. Ported bit-identical from attn11
 # `src/attn.cyr:attn_core_fwd_row / attn_fwd_row` + `src/model.cyr:model_fwd_row`
-# (learned-absolute positions; causal MHA/GQA — rupantara's M1 scope: no RoPE /
-# MLA / SSM / MoE). Reuses ru_ln_fwd / ru_mlp_fwd / ru_head_fwd_row on one row.
+# (causal MHA/GQA/MQA; no MLA, SSM or MoE), for the GPT-2 block and, since 0.7.0, the
+# llama-class pieces an extended descriptor selects. Reuses the batch path's norm, MLP
+# and head kernels on one row.
 #
 # ARITHMETIC CONTRACT (attn11 docs/architecture/003; Pope et al. 2022,
 # arXiv:2211.05102 — KV-cache inference): each op here is the same kernel the
@@ -215,9 +216,10 @@ fn _ru_embed_row(cfg, params, tok, pos, x_row): i64 {
 # The index of the largest logit; on a tie the lowest index (strictly-greater scan).
 # A NaN logit never wins (f64_gt is 0 against it) unless it is logits[0], which then
 # stays the answer — a NaN-poisoned row returns 0, not a random id. RU_ERR_ARG (-4)
-# for V < 1 (through 0.5.1 it read logits[0] of an empty row and returned 0).
+# for V < 1 (through 0.5.1 it read logits[0] of an empty row and returned 0) or a 0
+# pointer (through 0.8.0 that crashed).
 fn ru_argmax(logits, V): i64 {
-    if (V < 1) { return RU_ERR_ARG(); }
+    if (V < 1 || logits == 0) { return RU_ERR_ARG(); }
     var best = 0;
     var bv = load64(logits);
     var i = 1;

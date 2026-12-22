@@ -3,7 +3,9 @@
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
 `[deps.rosnet]` (rupantara calls rosnet's `linear_fwd`, `t_alloc` and `t_zero`).
-Pre-1.0: the surface may still move. Nothing here is frozen until v1.0.
+**Frozen for 1.0** (the freeze candidate). From 1.0.0 this surface is the 1.x
+promise in [`STABILITY.md`](../STABILITY.md); until then it changes only to fix
+a defect. `linear_fwd_gpu` is outside it.
 
 ## Conventions
 
@@ -13,21 +15,29 @@ Pre-1.0: the surface may still move. Nothing here is frozen until v1.0.
   `y(M,N) = x(M,K) @ W(K,N) + b`.
 - **Return values** are `0` on success. The validated entries (below) return a
   negative code instead, before writing anything.
+- **Buffer sizes** are written after the name: `mean(M)` holds `M` elements and
+  `fc(M,F)` holds `M * F`.
+- **Overlap:** an output or scratch buffer must not overlap an input, the
+  descriptor or another buffer of the same call, except where a function's row
+  says it may.
+- **During a call** the descriptor, the parameters and the token ids must not
+  change. They are checked once and then read again.
 
 ## Errors and validation
 
 | Code | Function | Meaning |
 |---|---|---|
 | `0` | `RU_OK()` | success |
-| `-1` | `RU_ERR_CFG()` | a malformed config (see `ru_cfg_check`) or a shape the kernels cannot index |
+| `-1` | `RU_ERR_CFG()` | a malformed or 0 config (see `ru_cfg_check`) or a shape the kernels cannot index |
 | `-2` | `RU_ERR_TOKEN()` | a token id outside `[0, V)` |
 | `-3` | `RU_ERR_POS()` | a decode position outside `[0, T)`, or a run length `n > T` |
-| `-4` | `RU_ERR_ARG()` | an unsupported option, a run length `n < 1`, or a 0 pointer |
+| `-4` | `RU_ERR_ARG()` | an unsupported option, a run length `n < 1`, or a 0 pointer other than `cfg` |
 
 **Validated entries** check their arguments and return a code with every
 output untouched (the KV cache included) on failure. They are `ru_model_fwd`,
 `ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_row`,
 `ru_model_fwd_row_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
+When a call has more than one fault, which code comes back is not promised.
 
 **Leaf kernels** take dims and buffers on trust, as rosnet's kernels do. They
 run no checks, so the inner loops pay nothing. They are `ru_ln_fwd`,
@@ -46,7 +56,10 @@ The descriptor is a caller-owned i64 array in one of two forms
 **Plain: 8 slots, 64 bytes, the GPT-2 block.**
 `ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias)` fills it: vocabulary,
 width, context (window length), query heads, K/V heads, layers, MLP hidden
-width, and 0/1 for attention biases. It stores the values as given. rupantara
+width, and 0/1 for attention biases. It stores the values as given, except that an
+`attn_bias` carrying the extended marker is stored as 2, which `ru_cfg_check`
+rejects. A field read from a file therefore cannot turn a 64-byte descriptor into
+the extended form. rupantara
 never reads past byte 64 of a plain descriptor. anukūlana stores these 8 slots
 in every checkpoint (an F64 `[8]` tensor named `"cfg"`), and its frozen 1.x API
 takes a caller-allocated 64-byte `cfg`. `tests/tcyr/layout.tcyr` checks the
@@ -75,7 +88,14 @@ its defaults is the plain one's model, with the same layout and bits.
   QK-norm). It is built as 1/N, so N = 100000 gives attn11's and `ru_ln_fwd`'s 1e-5 bit
   for bit.
 - **Every value is an integer below 2^53**, the marker included, so a descriptor stored
-  as f64 reads back exactly.
+  as f64 reads back exactly. `ru_cfg_check` enforces it.
+- **`ru_cfg_slots()` is 24 throughout 1.x.** A larger form would come with its own init
+  and size functions.
+- **`ru_cfg_init_ext` stores an `attn_bias` other than 0 or 1 as 2,** which
+  `ru_cfg_check` rejects. The setters refuse that descriptor too, so check it, or the
+  setters' return codes.
+- **The setters store the value as given.** `ru_cfg_check` judges it, and every model
+  entry runs that check.
 - **The setters refuse a plain descriptor:** they return `RU_ERR_CFG` and write nothing,
   because its 64 bytes end at slot 7. The readers return the default for every slot
   past 7 of a plain descriptor, without reading past it.
@@ -92,12 +112,13 @@ its defaults is the plain one's model, with the same layout and bits.
 
 `ru_cfg_check(cfg)` returns 0 or `RU_ERR_CFG`. It requires:
 
-- `V, C, T, nh, nkv, F >= 1` and `NL >= 0`
+- `cfg` is not 0 (the readers and `ru_cfg_ext` trust it, and do not check)
+- `V, C, T, nh, nkv, F >= 1` and `NL >= 0`, each below 2^53
 - `C % nh == 0` (whole heads; `hd = C / nh`)
 - `nh % nkv == 0` (whole GQA groups; `nkv == nh` is MHA, `nkv == 1` is MQA)
 - slot 7 is `attn_bias`, 0 or 1, or `attn_bias` plus the extended marker
 - for an extended descriptor, whose buffer must hold `ru_cfg_slots()` i64:
-  - each kind is 0 or 1, and eps and base are non-negative;
+  - each kind is 0 or 1, and eps and base are in `[0, 2^53)`;
   - the RoPE fields are 0 without RoPE;
   - under RoPE, the head dim is even and the scaling is 0;
   - the reserved slots are 0
@@ -141,17 +162,26 @@ attn11's backward reads it.
 | `ru_model_fwd_n_s(cfg, params, tokens, n, logits, probs, scratch)` | The same on caller scratch (`ru_model_scratch_count`, enough for any `n`). Bit-identical. (0.6.0) |
 | `ru_model_fwd_row(cfg, params, tok, pos, kv, logits)` | One decode step: `tok` at position `pos` reads the KV cache for `0..pos-1`, appends its own K/V, and writes `logits(V)`. **Allocates**. |
 | `ru_model_fwd_row_s(cfg, params, tok, pos, kv, logits, scratch)` | The same on caller scratch. Bit-identical. |
-| `ru_argmax(logits, V)` | Greedy next token. A tie goes to the lowest index. A NaN past index 0 never wins, and a NaN at index 0 stays the answer. Returns `RU_ERR_ARG` for `V < 1`. |
+| `ru_argmax(logits, V)` | Greedy next token. A tie goes to the lowest index. A NaN past index 0 never wins, and a NaN at index 0 stays the answer. Returns `RU_ERR_ARG` for `V < 1` or a 0 pointer. |
 
 **Use the `_s` entries in loops.** The allocating entries are the one-shot
 convenience, and they stay in the 1.x surface as that
-([ADR 0007](adr/0007-allocating-entries-stay.md)). Each call allocates what its
-`_s` twin's caller would, and gives the same bits and codes. rosnet's allocator
-is a bump allocator and never frees. `ru_model_fwd_row` leaves its scratch behind on every token:
-measured, 106.5 MB of heap over 1,000 decode steps at GPT-2 widths (C = 768,
+([ADR 0007](adr/0007-allocating-entries-stay.md)). They give the same bits and
+codes as their `_s` twins. `ru_model_fwd` and `ru_model_fwd_row` allocate the
+count their twin's sizing function returns, and `ru_model_fwd_n` only what `n` rows
+need. rosnet's allocator is a bump allocator and never frees.
+`ru_model_fwd_row` leaves its scratch behind on every token: measured, 106.5 MB of heap over 1,000 decode steps at GPT-2 widths (C = 768,
 F = 3072), against 0 bytes for `ru_model_fwd_row_s`. Allocate one scratch block
 and one KV cache, and reuse them for the whole sequence. The scratch needs no
 clearing: every slot is written before it is read.
+
+**When an allocation fails, the process exits.** rosnet's `t_alloc` prints a
+message and exits when memory runs out, and also for any single request over
+2 GiB, cyrius's per-allocation cap, however much memory is free. A valid config
+can need more: at C = 768, F = 3072 and nkv = nh the model scratch passes 2 GiB above
+T = 19,408.
+For one that does, map the block yourself and call the `_s` entry, which allocates
+nothing.
 
 **Decode.** Feed positions `0, 1, …, T-1` in order. Row `pos` of
 `ru_model_fwd` and the cached step at `pos` are bit-identical. A position at or
@@ -202,11 +232,10 @@ name: `_cfg_V` is `ru_cfg_v`, `_cfg_Ckv` is `ru_cfg_ckv`, `_ru_o_Wq` is
 `_bk`, `_bv`, `_bo`), `_ru_blk` is `ru_blk_size`, and `_ru_blk_base` is
 `ru_blk_base`.
 
-**anukūlana's consumer set is 29 of them** (counted in its 1.6.1 source,
-`docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md`):
-the 8 slot readers `_cfg_V` to `_cfg_bias` (not `_cfg_Ckv`), `_ru_blk_base`,
-the 12 block offsets `_ru_o_ln1g` to `_ru_o_bproj`, the 4 model pointers, and
-`_bq` / `_bk` / `_bv` / `_bo`. `tests/tcyr/layout.tcyr` calls each by name and
+**anukūlana calls only the public names** since its 1.7.0. Its releases through
+1.6.x call 29 of the underscore names
+(`docs/development/issues/2026-11-09-anukulana-uses-29-layout-helpers.md`), which
+is why the aliases stay. `tests/tcyr/layout.tcyr` calls each of the 29 by name and
 holds its value to the layout above, so a rename or a moved field fails
 `make test`. It also holds each public name to its alias.
 
@@ -225,28 +254,33 @@ holds its value to the layout above, so a rename or a moved field fails
   when its piece is on)
 - **Pointers** (byte addresses):
   - **Whole model:** `ru_p_tokemb(params)`, `ru_p_posemb(params, cfg)` (0 under
-    RoPE), `ru_p_lnfg`, `ru_p_lnfb`, and `ru_p_head` (`tok_emb` when tied).
+    RoPE), `ru_p_lnfg(params, cfg)`, `ru_p_lnfb(params, cfg)`, and
+    `ru_p_head(params, cfg)` (`tok_emb` when tied).
   - **Per block:** `ru_p_bq`, `ru_p_bk`, `ru_p_bv`, `ru_p_bo`, `ru_p_qgain`,
     `ru_p_kgain`, `ru_p_gate`, `ru_p_w3` and `ru_p_b3`, each `(cfg, pblk)` and 0
     when its piece is off.
 
 ## Building blocks (leaf kernels)
 
+The sizes and contents given here are part of the surface: a consumer's backward
+reads these buffers. A buffer called "scratch" has a fixed size and unspecified
+contents afterwards.
+
 | Function | Shape / notes |
 |---|---|
-| `ru_ln_fwd(x, gamma, beta, y, mean, rstd, M, C)` | LayerNorm per row, eps 1e-5. `y` may alias `x`. |
-| `ru_gelu_fwd(x, y, n)` | GELU, tanh form (GPT-2). `y` may alias `x`. |
-| `ru_gelu_fwd_t(x, y, t, n)` | The same `y`, bit for bit, and also `t[i] = tanh(c·(x + a·x³))`, the value the forward used. A GELU backward that forms `x2 = x·x`, `x3 = x2·x` recomputes exactly this `t`, so it can load it instead of calling `f64_tanh` again (about 95 ns per element). `y` may alias `x`; `t` must not overlap `y`. (0.6.1) |
-| `ru_attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv)` | Causal scaled-dot-product attention after the projections. Fills `Pc(nh,T,T)` and `concat(T,C)`. |
-| `ru_attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv)` | One query against cache rows `0..pos`. |
-| `ru_attn_fwd(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kind)` | Projections, the core, then Wo. Biases may be 0. `pos_kind` must be 0 (learned-absolute); 1 (RoPE) returns `RU_ERR_ARG`. Validated. |
-| `ru_attn_fwd_row(...)` | The cached single-row version: appends K/V at `pos`. |
-| `ru_mlp_fwd(x, Wfc, bfc, Wproj, bproj, fc, gg, y, M, C, F)` | `gelu(x @ Wfc + bfc) @ Wproj + bproj` |
-| `ru_embed_fwd(tokens, tok_emb, pos_emb, x0, n, C)` | `x0[t] = tok_emb[tokens[t]] + pos_emb[t]` |
-| `ru_head_fwd_row(f_row, tok_emb, logits_row, C, V)` / `ru_head_fwd(f, tok_emb, logits, n, C, V)` | The weight-tied head. |
-| `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
-| `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
-| `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
+| `ru_ln_fwd(x, gamma, beta, y, mean, rstd, M, C)` | LayerNorm per row of `x(M,C)`, eps 1e-5: `y(M,C) = (x - mean) · rstd · gamma + beta`, with `gamma(C)` and `beta(C)`. Writes `mean(M)` and `rstd(M) = 1/sqrt(var + eps)`, both required. `y` may alias `x`. |
+| `ru_gelu_fwd(x, y, n)` | GELU, tanh form (GPT-2), `x(n)` to `y(n)`. `y` may alias `x`. |
+| `ru_gelu_fwd_t(x, y, t, n)` | The same `y(n)`, bit for bit, and also `t(n)`: `t[i] = tanh(c·(x + a·x³))`, the value the forward used. A GELU backward that forms `x2 = x·x`, `x3 = x2·x` recomputes exactly this `t`, so it can load it instead of calling `f64_tanh` again (about 95 ns per element). `y` may alias `x`; `t` must not overlap `y`. (0.6.1) |
+| `ru_attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv)` | Causal scaled-dot-product attention after the projections, from `Qc(T,C)`, `Kc(T,Ckv)` and `Vc(T,Ckv)`. Fills `Pc(nh,T,T)`, the probabilities with the upper triangle 0, and `concat(T,C)`. |
+| `ru_attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv)` | One query `q_row(C)` against cache rows `0..pos` of `Kc` and `Vc` (`Ckv` wide). Writes `concat_row(C)`. `prow(pos+1)` is scratch. |
+| `ru_attn_fwd(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kind)` | Projections, the core, then Wo. `Wq(C,C)`, `Wk(C,Ckv)`, `Wv(C,Ckv)`, `Wo(C,C)`; `x(T,C)` to `out(T,C)`. The biases `bq(C)`, `bk(Ckv)`, `bv(Ckv)` and `bo(C)` may be 0. `ar` holds `ru_attn_arena_size(T, C, nh, nkv)`. `pos_kind` must be 0 (learned-absolute); 1 (RoPE) returns `RU_ERR_ARG`. Validated: the shape, the arena and weight sizes, and a 0 weight, `x`, `out` or `ar`. The arena `ar` then holds `Pc(nh,T,T)` at element `T*C + 2*T*Ckv`. |
+| `ru_attn_fwd_row(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x_row, out_row, Kc, Vc, prow, concat_row, q_row, pos, C, nh, nkv)` | The cached single-row version, learned positions: projects `x_row(C)`, writes row `pos` of `Kc` and `Vc` (`Ckv` wide, rows `0..pos-1` already filled), and writes `out_row(C)`. `prow(pos+1)`, `concat_row(C)` and `q_row(C)` are scratch. Weights and biases as in `ru_attn_fwd`. |
+| `ru_mlp_fwd(x, Wfc, bfc, Wproj, bproj, fc, gg, y, M, C, F)` | `y(M,C) = gelu(x @ Wfc + bfc) @ Wproj + bproj`, from `x(M,C)`, `Wfc(C,F)`, `bfc(F)`, `Wproj(F,C)` and `bproj(C)`. Writes `fc(M,F) = x @ Wfc + bfc` and `gg(M,F) = gelu(fc)`. Biases may be 0. |
+| `ru_embed_fwd(tokens, tok_emb, pos_emb, x0, n, C)` | `x0[t] = tok_emb[tokens[t]] + pos_emb[t]`, from `tokens(n)`, `tok_emb(V,C)` and the first `n` rows of `pos_emb`, `C` wide, to `x0(n,C)`. The ids are trusted. |
+| `ru_head_fwd_row(f_row, tok_emb, logits_row, C, V)` / `ru_head_fwd(f, tok_emb, logits, n, C, V)` | The LM head, `logits = f @ tok_emb^T`: one row, `f_row(C)` to `logits_row(V)`, or `f(n,C)` to `logits(n,V)`. `tok_emb(V,C)` is the token embedding when tied, or the head matrix. |
+| `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted, `logits(M,V)` to `probs(M,V)`. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
+| `ru_block_fwd(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1, m2, r2, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. `pblk` is the block's byte address, `params + ru_blk_base(cfg, L) * 8`. `xout` may be `xin`. Scratch: `a`, `attn_out`, `b` and `mlp_out` `(T,C)` each, `fc` and `gg` `(T,F)` each, `m1`, `r1`, `m2` and `r2` `(T)` each. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and afterwards the block's probabilities `Pc(nh,T,T)` at element `T*C + 2*T*Ckv`. On the GPT-2 block it returns `ru_attn_fwd`'s code when that refuses, with `xout` untouched. |
+| `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the number of tiles the GPU ran, 0 when the CPU did the work. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
 | `rupantara_version()` | `major*10000 + minor*100 + patch` (0.8.0 → 800) |
 
 ## The modern-block leaves (0.6.2)
@@ -268,11 +302,11 @@ The leaves below remain for a consumer building its own forward.
 
 | Function | Shape / notes |
 |---|---|
-| `ru_rms_fwd(x, gamma, y, rstd, M, C, eps)` | RMSNorm per row: `y = x · rstd · gamma`, `rstd = 1/sqrt(mean(x²) + eps)`, no beta. `eps` is an f64; `ru_rms_eps()` is attn11's 1e-5 (checkpoints also use 1e-6). Writes `rstd(M)` unless `rstd` is 0. `y` may alias `x`. |
-| `ru_rope_fwd(X, rows, pos0, width, nh, base)` | RoPE in place over `X(rows, width)`: row `r` at position `pos0 + r`, `nh` heads of `hd = width/nh`, each **interleaved** pair `(2k, 2k+1)` rotated by `(pos0 + r) · base^(-2k/hd)`. `base` is an f64; `ru_rope_base()` is attn11's 10000 (llama 3: 500000). `hd` should be even, `base >= 1`. One row at `pos0 = pos` is the decode form, bit-identical to the batch row. |
-| `ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)` | `y = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`. `fc`, `up`, `h` are `M·F` scratch; `h` may alias `fc` or `up` (the model entries write it over `fc`). Any bias may be 0. `y` must not overlap the scratch. |
-| `ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C)` | `gs = sigmoid(x Wg)` (`Wg` is C × C, no bias), then `concat *= gs`, before Wo. `cpre`, when not 0, receives the ungated `concat`. |
-| `ru_sigmoid_fwd(x, y, n)` | The two-branch stable sigmoid. `y` may alias `x`. |
+| `ru_rms_fwd(x, gamma, y, rstd, M, C, eps)` | RMSNorm per row of `x(M,C)`: `y(M,C) = x · rstd · gamma`, `rstd = 1/sqrt(mean(x²) + eps)`, with `gamma(C)` and no beta. `eps` is an f64; `ru_rms_eps()` is attn11's 1e-5 (checkpoints also use 1e-6). Writes `rstd(M)` unless `rstd` is 0. `y` may alias `x`. |
+| `ru_rope_fwd(X, rows, pos0, width, nh, base)` | RoPE in place over `X(rows, width)`: row `r` at position `pos0 + r`, `nh` heads of `hd = width/nh`, each **interleaved** pair `(2k, 2k+1)` rotated by `(pos0 + r) · base^(-2k/hd)`. `base` is an f64; `ru_rope_base()` is attn11's 10000 (llama 3: 500000). `hd` should be even, `base >= 1` and `pos0 >= 0`. One row at `pos0 = pos` is the decode form, bit-identical to the batch row. |
+| `ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, y, M, C, F)` | `y(M,C) = (silu(x W1 + b1) ⊙ (x W3 + b3)) W2 + b2`, from `x(M,C)`, `W1(C,F)`, `W3(C,F)`, `W2(F,C)`, `b1(F)`, `b3(F)` and `b2(C)`. Writes `fc(M,F) = x W1 + b1`, `up(M,F) = x W3 + b3` and `h(M,F) = silu(fc) ⊙ up`, which a backward reads. `h` may be `fc` or `up` and then replaces it (the model entries write it over `fc`). Any bias may be 0. `y` must not overlap the three. |
+| `ru_attn_gate_fwd(x, Wg, gs, concat, cpre, M, C)` | `gs(M,C) = sigmoid(x Wg)` (`x` is `(M,C)`, `Wg` is C × C, no bias), then `concat(M,C) *= gs`, before Wo. `cpre(M,C)`, when not 0, receives the ungated `concat`. |
+| `ru_sigmoid_fwd(x, y, n)` | The two-branch stable sigmoid, `x(n)` to `y(n)`. `y` may alias `x`. |
 
 **QK-norm** is `ru_rms_fwd` over head rows: a `(T, C)` query block is
 `(T·nh, hd)` rows, so `ru_rms_fwd(q, gq, q, rs, T*nh, hd, eps)` normalizes every
@@ -293,17 +327,21 @@ Verify a GGUF file's ordering before relying on it.
 
 ## Numerical reproducibility
 
-An output is a function of its inputs and of three keys: the rupantara release,
-the cyrius pin and the target. The 1.x policy is
+An output is a function of its inputs and of four keys: the rupantara release, the
+rosnet version, the cyrius pin and the target. rosnet is a key because the consumer
+declares it, and its `linear_fwd` is every projection here. The 1.x policy is
 [ADR 0009](adr/0009-reproducibility-promise.md).
 
-- **Same release, pin and target: bit-identical, always.** That covers:
+- **NaN outputs are the exception throughout.** Where a NaN comes out is the same, but
+  its sign and payload are not promised: rosnet's AVX2 and SSE2 paths can carry a
+  different operand's.
+- **Same four keys: bit-identical, always.** That covers:
   - every run;
   - batch against cached decode;
   - the `_s` entries against the allocating ones;
   - a prefix against its rows;
   - an extended descriptor at its defaults against a plain one.
-- **Across releases at the same pin and target:**
+- **Across releases, the other keys equal:**
   - **A patch release moves no existing output.**
   - **A minor release may**, only for a reviewed numerical change (an accuracy or
     correctness fix, or a pin bump that moves bits). It is named in the CHANGELOG
@@ -336,8 +374,10 @@ the cyrius pin and the target. The 1.x policy is
     - **RoPE,** through position 131,071, because its trig is a series and binary
       powering, not a builtin.
 - **attn11 parity at any shared pin.** `ru_model_fwd` equals attn11's
-  `model_forward` bit for bit when both are built with one toolchain: attn11's
-  `test_rupantara_parity`, and `tests/tcyr/arch.tcyr` for the modern block.
+  `model_forward` bit for bit when both are built with one toolchain and one rosnet:
+  attn11's `test_rupantara_parity`, and `tests/tcyr/arch.tcyr` for the modern block.
+  It holds at the values attn11 has: eps 1e-5, RoPE base 10000, and F = 4C, or
+  floor(8C/3) under SwiGLU.
 - **RoPE at long positions.** The binary powering lets a rotated pair's squared
   length drift by about 4.3e-16 × position, relative: 1.7e-12 at 4,000 and
   5.7e-11 at 131,071. That is attn11's construction, kept for the bits.

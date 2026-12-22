@@ -65,3 +65,12 @@ convenience. Document that, and the per-call heap cost, as their contract.**
     rupantara does not have (`SECURITY.md`).
   - Two models of different sizes would still fight over one block.
 - **Free the block before returning.** Not possible: rosnet's bump allocator has no free.
+
+## Clarifications (2026-12-21, the freeze review)
+
+- **`ru_model_fwd_n` allocates what `n` rows need,** which is less than the count its `_s`
+  twin documents (`ru_model_scratch_count`, sized for `T`). The other two allocate exactly
+  their twin's count.
+- **An allocating entry can end the process.** rosnet's `t_alloc` exits when memory runs
+  out, and for any single request over 2 GiB (cyrius's per-allocation cap), however much
+  memory is free.

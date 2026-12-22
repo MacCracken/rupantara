@@ -1,6 +1,7 @@
 # Makefile for rupantara — pure-Cyrius transformer-forward library.
 #
 #   make build   — link-check the library (programs/smoke.cyr)
+#   make build-agnos — the same for the AGNOS target plus every suite, build only
 #   make test    — CPU test suites (tests/tcyr/*.tcyr; the golden gate among them)
 #   make test-aarch64 — every suite cross-built for aarch64, run under qemu-aarch64
 #   make golden-bless — rewrite tests/golden/*.txt after a reviewed numerical change
@@ -29,6 +30,16 @@ build: check-lib-wiring
 	@mkdir -p build
 	CYRIUS_DCE=1 $(CYRIUS) build programs/smoke.cyr build/rupantara_smoke
 	@echo "smoke: $$(wc -c < build/rupantara_smoke) bytes"
+
+# the AGNOS build check CI runs (build only: running needs a booted AGNOS kernel)
+.PHONY: build-agnos
+build-agnos: check-lib-wiring
+	@mkdir -p build
+	$(CYRIUS) build --agnos programs/smoke.cyr build/rupantara_smoke_agnos
+	$(CYRIUS) build --agnos programs/gpulayer.cyr build/gpulayer_agnos
+	@for f in tests/tcyr/*.tcyr; do \
+		$(CYRIUS) build --agnos $$f build/$$(basename $$f .tcyr)_agnos || exit 1; \
+	done
 
 .PHONY: test
 test: check-lib-wiring

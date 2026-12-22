@@ -58,6 +58,10 @@ fn test_cfg_rejects(): i64 {
     assert_eq(ru_cfg_check(_cfg(2, 2, 2, 1, 1, 1, 9223372036854775807, 0)), RU_ERR_CFG(), "cfg rejects: C*F overflow");
     assert_eq(ru_cfg_check(_cfg(9, 8, 5, 2, 2, 4611686018427387904, 32, 0)), RU_ERR_CFG(),
       "cfg rejects: NL*blk overflow");
+    # a dim an f64 cannot store exactly (2^53 and up), within the 2^56-element cap
+    assert_eq(ru_cfg_check(_cfg(9007199254740992, 1, 1, 1, 1, 0, 1, 0)), RU_ERR_CFG(), "cfg rejects: V = 2^53");
+    assert_eq(ru_cfg_check(_cfg(1, 1, 1, 1, 1, 0, 9007199254740992, 0)), RU_ERR_CFG(), "cfg rejects: F = 2^53");
+    assert_eq(ru_cfg_check(_cfg(9007199254740991, 1, 1, 1, 1, 0, 1, 0)), RU_OK(), "cfg accepts: V = 2^53 - 1");
     return 0;
 }
 
@@ -283,8 +287,43 @@ fn test_attn_fwd_rejects(): i64 {
       "ru_attn_fwd: pos_kind = 1 (RoPE, not implemented) rejected");
     assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, T, C, 0, 1, 0), RU_ERR_CFG(),
       "ru_attn_fwd: nh = 0 rejected");
+    # an arena past 2^56 elements (nh * T * T), and each 0 pointer in turn (0.8.x: these crashed)
+    assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, 1073741824, 1024, 1024, 1, 0), RU_ERR_CFG(),
+      "ru_attn_fwd: an arena past 2^56 elements rejected");
+    assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, 1, 2147483648, 1, 1, 0), RU_ERR_CFG(),
+      "ru_attn_fwd: C x C weights past 2^56 elements rejected");
+    var nulls = 0;
+    nulls = nulls + ru_attn_fwd(0, 0, I, 0, I, 0, I, 0, x, out, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, 0, 0, I, 0, I, 0, x, out, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, I, 0, 0, 0, I, 0, x, out, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, I, 0, I, 0, 0, 0, x, out, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, 0, out, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, 0, ar, T, C, 1, 1, 0);
+    nulls = nulls + ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, 0, T, C, 1, 1, 0);
+    assert_eq(nulls, 7 * RU_ERR_ARG(), "ru_attn_fwd: a 0 weight, x, out or ar rejected");
     assert_eq(sentinel_intact(out, T * C), 1, "rejected ru_attn_fwd wrote nothing");
     assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, T, C, 1, 1, 0), 0, "ru_attn_fwd: pos_kind = 0 runs");
+    return 0;
+}
+
+# ru_block_fwd passes on ru_attn_fwd's refusal (a 0 arena) and leaves xout alone: ignoring it
+# would add an unwritten attn_out to the residual and return 0.
+fn test_block_fwd_refusal(): i64 {
+    var T = 3; var C = 8; var F = 16;
+    _model(4, C, T, 2, 2, 1, F, 0, 7);
+    var pblk = g_par + ru_blk_base(g_cfg, 0) * 8;
+    var x = t_alloc(T * C);
+    fill_det(x, T * C, 5);
+    var y = t_alloc(T * C);
+    fill_sentinel(y, T * C);
+    var fc = t_alloc(T * F); var gg = t_alloc(T * F);
+    var a = t_alloc(T * C); var ao = t_alloc(T * C); var b = t_alloc(T * C); var mo = t_alloc(T * C);
+    var m1 = t_alloc(T); var r1 = t_alloc(T); var m2 = t_alloc(T); var r2 = t_alloc(T);
+    assert_eq(ru_block_fwd(g_cfg, pblk, x, y, a, ao, b, mo, fc, gg, m1, r1, m2, r2, 0), RU_ERR_ARG(),
+      "ru_block_fwd: a 0 arena is ru_attn_fwd's refusal");
+    assert_eq(sentinel_intact(y, T * C), 1, "refused ru_block_fwd left xout alone");
+    var ar = t_alloc(ru_attn_arena_size(T, C, 2, 2));
+    assert_eq(ru_block_fwd(g_cfg, pblk, x, y, a, ao, b, mo, fc, gg, m1, r1, m2, r2, ar), 0, "ru_block_fwd runs");
     return 0;
 }
 
@@ -299,6 +338,7 @@ fn test_argmax(): i64 {
     store64(lg, 0x7FF8000000000000);                     # NaN at 0
     assert_eq(ru_argmax(lg, 5), 0, "argmax: NaN at index 0 stays the answer (documented)");
     assert_eq(ru_argmax(lg, 0), RU_ERR_ARG(), "argmax: V = 0 rejected");
+    assert_eq(ru_argmax(0, 5), RU_ERR_ARG(), "argmax: a 0 pointer rejected");
     return 0;
 }
 
@@ -328,6 +368,7 @@ fn main(): i64 {
     test_decode_rejects();
     test_decode_scratch_bits();
     test_attn_fwd_rejects();
+    test_block_fwd_refusal();
     test_argmax();
     test_softmax_large();
     return assert_summary();

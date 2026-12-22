@@ -43,7 +43,8 @@ for the layout helpers. 0.7.1 recorded the other three decisions: the allocating
 entries, the GPU path, and the reproducibility promise. 0.7.x is complete.
 
 0.8.0 opened the freeze candidate on cyrius 6.7.24, with a numerical change on
-aarch64 and none on x86_64. The 0.8.x items below are still to do.
+aarch64 and none on x86_64. The freeze documents and the re-audit are done,
+unreleased. The release candidates are what is left of 0.8.x.
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 
@@ -162,16 +163,18 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
 
 ## 0.8.x — freeze candidate
 
-- **`STABILITY.md`**, the 1.x promise. It covers signatures, error codes, the
-  packed layout, the config descriptor, and the reproducibility policy from
-  0.7.x. Mark `docs/api.md` frozen.
-- **Re-audit what 0.6–0.7 added** on the six dimensions: memory safety, integer
-  overflow, shape and bounds, resource caps, fail-loud, and the no-write
-  guarantee. That covers the variable-length forward, the lean scratch and the
-  config growth. Update `SECURITY.md`.
-- **A complete CHANGELOG** for 0.x. The version-consistency gate already exists.
+- **✅ `STABILITY.md`** (2026-12-21), the 1.x promise. It covers signatures, error
+  codes, the packed layout, the config descriptor, and the reproducibility policy
+  from 0.7.x. `docs/api.md` is marked frozen.
+- **✅ The re-audit of what 0.6–0.7 added** (2026-12-21,
+  [`docs/audit/2026-12-21-audit.md`](../audit/2026-12-21-audit.md)). It fixed a
+  64-byte descriptor read past its end and four input checks. `SECURITY.md` is
+  updated. attn11 1.19.0's and anukūlana 1.10.1's suites pass on the result.
+- **✅ A complete CHANGELOG** for 0.x: every tag has its section.
 - **Release candidates:** cut `1.0.0-rc.N` tags (`release.yml` accepts them),
-  and run attn11 and anukūlana against each one.
+  and run attn11 and anukūlana against each one. **⚠ Cross-repo:** needs the
+  maintainer's go. CI's version check accepts an rc `VERSION`; for it
+  `rupantara_version()` returns the final number (10000).
 
 ## 1.0.0 — the cut
 

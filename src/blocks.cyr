@@ -60,7 +60,11 @@ fn _RU_CFG_EXT(): i64 { return 353617790464; }
 
 # A plain descriptor (8 i64 at cfg): V, C, T, nh, nkv, NL, F, attn_bias. F is explicit
 # (GPT-2 uses 4*C) so a consumer with a different MLP ratio is not forced to 4*C. Stores
-# the fields as given; ru_cfg_check validates them (every model entry runs it).
+# the fields as given; ru_cfg_check validates them (every model entry runs it). One
+# exception: an attn_bias that carries the extended marker is stored as 2, which
+# ru_cfg_check rejects. A field read from a file can therefore never turn this 64-byte
+# descriptor into the 192-byte form, which would be read past its end (through 0.8.0 it
+# could).
 fn ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias): i64 {
     store64(cfg, V);
     store64(cfg + 8, C);
@@ -69,17 +73,23 @@ fn ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias): i64 {
     store64(cfg + 32, nkv);
     store64(cfg + 40, NL);
     store64(cfg + 48, F);
-    store64(cfg + 56, attn_bias);
+    var ab = attn_bias;
+    if ((ab - (ab & 1)) == _RU_CFG_EXT()) { ab = 2; }
+    store64(cfg + 56, ab);
     return 0;
 }
 
 # An extended descriptor (ru_cfg_slots() i64 at cfg) for the GPT-2 block: slots 0..7 as
 # ru_cfg_init writes them, the marker added into slot 7, and slots 8..23 zero. The
 # ru_cfg_set_* calls then select the block's pieces. Stores the fields as given;
-# ru_cfg_check validates them.
+# ru_cfg_check validates them. An attn_bias other than 0 or 1 is stored as 2, which
+# ru_cfg_check rejects: added to the marker as given (through 0.8.0), minus the marker
+# cancelled it and left a valid plain descriptor, the wrong model with no error.
 fn ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, attn_bias): i64 {
     ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, attn_bias);
-    store64(cfg + 56, attn_bias + _RU_CFG_EXT());
+    var ab = attn_bias;
+    if (_ru_01(ab) == 0) { ab = 2; }
+    store64(cfg + 56, ab + _RU_CFG_EXT());
     var k = 8;
     while (k < 24) { store64(cfg + k * 8, 0); k = k + 1; }
     return 0;
@@ -154,8 +164,9 @@ fn _ru_attn_modern(cfg): i64 {
     return 0;
 }
 
-# Store slot k (8..23) of an extended descriptor. RU_OK, or RU_ERR_CFG with nothing
-# written for a 0 or plain descriptor, whose 64 bytes end at slot 7.
+# Store slot k (8..23) of an extended descriptor, as given: ru_cfg_check judges the value,
+# not the setter. RU_OK, or RU_ERR_CFG with nothing written for a 0 or plain descriptor,
+# whose 64 bytes end at slot 7.
 fn _ru_cfg_put(cfg, k, v): i64 {
     if (cfg == 0) { return RU_ERR_CFG(); }
     if (ru_cfg_ext(cfg) == 0) { return RU_ERR_CFG(); }
@@ -198,18 +209,25 @@ fn _ru_01(v): i64 {
     return 0;
 }
 
+# 1 when v is in [0, 2^53): a whole number an f64 holds exactly, so a descriptor stored as
+# f64 reads back unchanged
+fn _ru_whole53(v): i64 {
+    if (v < 0 || v >= 9007199254740992) { return 0; }
+    return 1;
+}
+
 # 1 when an extended descriptor's slots 8..23 are valid: each kind a value rupantara runs,
-# the eps and base non-negative, the RoPE fields 0 without RoPE, an even head dim with it
+# the eps and base in [0, 2^53), the RoPE fields 0 without RoPE, an even head dim with it
 # (each rotated pair needs both its elements), no RoPE scaling yet, the reserved slots 0.
 fn _ru_cfg_ext_ok(cfg): i64 {
     if (_ru_01(load64(cfg + 64)) == 0) { return 0; }                # norm kind
-    if (load64(cfg + 72) < 0) { return 0; }                         # norm eps N
+    if (_ru_whole53(load64(cfg + 72)) == 0) { return 0; }           # norm eps N
     var pk = load64(cfg + 80);
     if (pk == 0) {
         if (load64(cfg + 88) != 0 || load64(cfg + 96) != 0) { return 0; }
     } elif (pk == 1) {
         if (((ru_cfg_c(cfg) / ru_cfg_nh(cfg)) % 2) != 0) { return 0; }
-        if (load64(cfg + 88) < 0 || load64(cfg + 96) != 0) { return 0; }
+        if (_ru_whole53(load64(cfg + 88)) == 0 || load64(cfg + 96) != 0) { return 0; }
     } else {
         return 0;
     }
@@ -226,7 +244,8 @@ fn _ru_cfg_ext_ok(cfg): i64 {
 }
 
 # 0 (RU_OK) when cfg describes a model every rupantara buffer and index can represent,
-# else RU_ERR_CFG (-1). Checks: cfg != 0; V, C, T, nh, nkv, F >= 1 and NL >= 0;
+# else RU_ERR_CFG (-1). Checks: cfg != 0; V, C, T, nh, nkv, F >= 1 and NL >= 0, each
+# below 2^53 (so an f64 stores it exactly; nh and nkv are at most C);
 # C % nh == 0 (whole heads); nh % nkv == 0 (whole GQA groups — nkv <= nh follows);
 # slot 7 is attn_bias (0 or 1), or attn_bias plus the extended marker, and then slots
 # 8..23 are valid (_ru_cfg_ext_ok; the caller's buffer must hold ru_cfg_slots() i64); and
@@ -239,6 +258,9 @@ fn _ru_cfg_ext_ok(cfg): i64 {
 fn ru_cfg_check(cfg): i64 {
     if (cfg == 0) { return RU_ERR_CFG(); }
     if (ru_cfg_v(cfg) < 1 || ru_cfg_f(cfg) < 1 || ru_cfg_nl(cfg) < 0) { return RU_ERR_CFG(); }
+    if (_ru_whole53(ru_cfg_v(cfg)) == 0 || _ru_whole53(ru_cfg_c(cfg)) == 0) { return RU_ERR_CFG(); }
+    if (_ru_whole53(ru_cfg_t(cfg)) == 0 || _ru_whole53(ru_cfg_f(cfg)) == 0) { return RU_ERR_CFG(); }
+    if (_ru_whole53(ru_cfg_nl(cfg)) == 0) { return RU_ERR_CFG(); }
     if (_ru_attn_dims_ok(ru_cfg_t(cfg), ru_cfg_c(cfg), ru_cfg_nh(cfg), ru_cfg_nkv(cfg)) == 0) { return RU_ERR_CFG(); }
     var s7 = load64(cfg + 56);
     var tag = s7 - (s7 & 1);
@@ -538,7 +560,8 @@ fn _ru_mlp(cfg, pblk, x, fc, gg, y, n): i64 {
 # descriptor, attn11 1.18.1's modern block. A building block: cfg and the buffers are
 # trusted (run ru_cfg_check first); the residual adds are _ru_add_rows. `arena` is the
 # full ru_attn_arena_size(T, C, nh, nkv) one: its Pc holds the block's probabilities
-# afterwards, as attn11's does.
+# afterwards, as attn11's does. Returns 0, or on the GPT-2 block ru_attn_fwd's code when
+# it refuses (a 0 arena, say), with xout untouched.
 fn ru_block_fwd(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1, m2, r2, arena): i64 {
     return _ru_block_rows(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1, m2, r2,
       arena, ru_cfg_t(cfg), 0);
@@ -567,8 +590,10 @@ fn _ru_block_rows(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1,
             _ru_attn_fwd_lean(Wq, ru_p_bq(cfg, pblk), Wk, ru_p_bk(cfg, pblk), Wv, ru_p_bv(cfg, pblk), Wo,
               ru_p_bo(cfg, pblk), a, attn_out, arena, n, C, nh, nkv);
         } else {
-            ru_attn_fwd(Wq, ru_p_bq(cfg, pblk), Wk, ru_p_bk(cfg, pblk), Wv, ru_p_bv(cfg, pblk), Wo,
+            # a refusal stops here: attn_out was not written, so adding it would be silent garbage
+            var rc = ru_attn_fwd(Wq, ru_p_bq(cfg, pblk), Wk, ru_p_bk(cfg, pblk), Wv, ru_p_bv(cfg, pblk), Wo,
               ru_p_bo(cfg, pblk), a, attn_out, arena, n, C, nh, nkv, 0);
+            if (rc != 0) { return rc; }
         }
     }
     _ru_add_rows(xout, xin, attn_out, nC);

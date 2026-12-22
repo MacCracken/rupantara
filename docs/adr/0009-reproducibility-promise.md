@@ -119,3 +119,23 @@ match, and states exactly when each key may move it.**
   bits.
 - **Have CI enforce the CHANGELOG note.** Deferred: it needs the base revision's dumps,
   which CI's shallow checkout lacks. `make golden-diff` gives the same answer locally.
+
+## Clarifications (2026-12-21, the freeze review)
+
+- **rosnet's version is a fourth key.** The consumer declares rosnet, and rosnet's
+  `linear_fwd` is every projection here. rosnet's own policy lets a minor release move
+  bits, so rupantara's release, the cyrius pin and the target do not fix the output on
+  their own. "The same key" above means all four, and attn11 parity needs one shared
+  rosnet as well as one toolchain.
+- **NaN is an exception to every bit-identity here.** Which outputs are NaN does not
+  change. Their sign and payload can: rosnet's AVX2 and SSE2 paths may carry a different
+  operand's (its ADR 0002). Measured: with NaN weights of mixed payloads, 66 of 66 logits
+  differed in their NaN bits between the two paths, and none with finite weights.
+- **Item 3 is about bits only.** A pin bump whose source no longer builds with the
+  previous cyrius or rosnet needs a minor release, even if nothing moves
+  (`STABILITY.md`).
+- **attn11 parity covers the values attn11 has:** every combination of block pieces at eps
+  1e-5, RoPE base 10000, and F = 4C, or floor(8C/3) under SwiGLU.
+- **It is measured against a named attn11 release,** recorded in
+  `docs/development/state.md`. A change on attn11's side is not a rupantara break. A
+  numerical change both take ships together with attn11's.

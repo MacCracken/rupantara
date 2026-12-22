@@ -5,6 +5,10 @@
 
 ## Version
 
+**Unreleased:** the freeze documents (`STABILITY.md`, `docs/api.md` marked frozen) and
+the [re-audit](../audit/2026-12-21-audit.md) of what 0.6 and 0.7 added. It fixes one
+read past a 64-byte descriptor and four input checks. No bit moved.
+
 **0.8.0 (2026-12-21):** opens the freeze candidate on cyrius 6.7.24.
 - **A numerical change on aarch64:** cyrius 6.7.21's more accurate `f64_exp` moves 2,302 of the
   golden dump's 14,514 values, by at most 1.1e-14. `tests/golden/aarch64.txt` is re-blessed.
@@ -87,7 +91,7 @@ hardening, optimization and repair sweep
 
 The surface is documented in [`docs/api.md`](../api.md).
 
-**Suite: 331 assertions in 12 files, green on x86_64 and on aarch64 (qemu).**
+**Suite: 349 assertions in 12 files, green on x86_64 and on aarch64 (qemu).**
 
 | Suite | Assertions |
 |---|---:|
@@ -97,10 +101,10 @@ The surface is documented in [`docs/api.md`](../api.md).
 | `forward` | 30 |
 | `decode` | 5 |
 | `gpu` | 11 |
-| `guard` | 94 |
+| `guard` | 104 |
 | `layout` | 37 |
 | `modern` | 30 |
-| `arch` | 67 |
+| `arch` | 75 |
 | `reference` | 29 |
 | `golden` | 3 (14,514 raw bit patterns per target, 27 cases) |
 
@@ -125,6 +129,10 @@ benchmarks. fmt, lint, vet and doc are clean.
   built against the 0.6.0 bundle. attn11's GPU,
   bidirectional, row, MLA, SSM, MoE and MTP paths are not de-duplicated:
   rupantara has no peer for them, by design.
+- **The parity reference is attn11 1.19.0** (2026-12-21). Its whole suite, 1,453
+  assertions, passes when built against the unreleased bundle, the modern-block parity
+  cases included. So do anukūlana 1.10.1's 12 suites (986 assertions). As a control,
+  a bundle with a wrong LayerNorm epsilon fails 14 of attn11's.
 - **0.6.2.** It changes no existing output: the golden re-bless only appended
   lines, on both targets. The new leaves are held to attn11 1.18.1's own code,
   carried verbatim in `tests/reference.cyr`. attn11's suite has not been run
@@ -198,7 +206,8 @@ with eight modern configurations in `test_rupantara_parity`. anukūlana 1.7.0 ca
 names, and its 1.8.0 imports the llama architecture through the extended descriptor.
 
 Open: nothing for 0.8.0. A consumer can move to it at any time: it compiles the same code, at its
-own pin.
+own pin. The descriptor fix on `main` protects anukūlana's converted-model and NF4 loaders without a
+change in anukūlana, once it takes the release that carries it.
 
 ## Next
 
@@ -206,5 +215,5 @@ own pin.
 0.6.0 and 0.6.1, with both consumers moved (attn11 1.15.3, anukūlana 1.5.1).
 **0.7.x is complete.** 0.7.0 shipped the extensible config and the public layout
 names, and 0.7.1 the other three decisions (ADRs 0007–0009, all Accepted). **0.8.x**, the freeze candidate,
-is open. Left in it:
-`STABILITY.md`, a re-audit of what 0.6–0.7 added, and `1.0.0-rc` tags.
+is open. `STABILITY.md` and the re-audit are done, unreleased. Left in it: the `1.0.0-rc` tags, with
+attn11 and anukūlana run against each.

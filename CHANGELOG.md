@@ -6,6 +6,64 @@ surface is still moving, no API freeze until v1.0).
 
 ## [Unreleased]
 
+The freeze candidate's documents and its security re-audit
+([`docs/audit/2026-12-21-audit.md`](docs/audit/2026-12-21-audit.md)). It fixes one read past a
+buffer and four input checks. No signature changed, and no output bit moved on either target.
+
+### Security
+
+- **A 64-byte descriptor could be read 128 bytes past its end.** `ru_cfg_init` stored `attn_bias` as
+  given, so a value carrying the extended form's marker turned a plain descriptor into the 192-byte
+  form. A consumer that fills a descriptor from a file could be handed that value: anukūlana's
+  converted-model and NF4 loaders do, on files signed by the key they are given. `ru_cfg_init` now
+  stores such a value as 2, which `ru_cfg_check` rejects. Present since 0.7.0.
+- **`ru_attn_fwd` and `ru_argmax` crashed on a 0 pointer** that `docs/api.md` and `SECURITY.md` said
+  they rejected. They now return `RU_ERR_ARG` before writing anything.
+- **`ru_attn_fwd` did not check its sizes.** Dims whose arena or C×C weights pass 2^56 elements now
+  return `RU_ERR_CFG`.
+
+### Fixed
+
+- **`ru_cfg_init_ext` could build a valid plain descriptor.** An `attn_bias` of minus the marker, or
+  1 minus it, cancelled the marker. `ru_cfg_check` accepted the result, the setters refused it, and a
+  caller that ignored their codes ran a GPT-2 block instead of the one it asked for. An `attn_bias`
+  other than 0 or 1 is now stored as 2 and rejected.
+- **`ru_block_fwd` ignored `ru_attn_fwd`'s return code** on the GPT-2 block. It now returns the code
+  and leaves `xout` alone, instead of adding an attention output that was never written.
+
+### Changed
+
+- **`ru_cfg_check` enforces the documented 2^53 bound** on every value. V, F, the eps and the RoPE
+  base were accepted above it, where an f64 cannot store them exactly. They now return `RU_ERR_CFG`.
+  The 2^56-element cap already bounded C, T and NL.
+- **The GPU path's internal names are private:** `linear_fwd_gpu_cpu_peer` is `_ru_gpu_cpu_peer`, and
+  `lfg_a`, `lfg_b`, `lfg_c` and `lfg_zbias` are `_ru_lfg_*`. None was documented, and neither consumer
+  used them.
+
+### Added
+
+- **[`STABILITY.md`](STABILITY.md),** the 1.x promise: the frozen surface, what each bump means, the
+  numerical policy, the supported targets, the reserved name prefixes, and what is outside it. It
+  takes effect at 1.0.0. CI requires the file.
+- **CI builds every suite for AGNOS** (`make build-agnos`), build only. attn11's AGNOS build relies on
+  the bundle, and nothing here checked it.
+
+### Docs
+
+- **`docs/api.md` is marked frozen for 1.0,** and gives what the freeze needs:
+  - the full argument lists of `ru_block_fwd` and `ru_attn_fwd_row`, and every leaf kernel's buffer
+    sizes and outputs;
+  - the values attn11 parity covers;
+  - the overlap rule, that inputs must not change during a call, and that the choice between two error
+    codes is not promised;
+  - that a 0 `cfg` returns `RU_ERR_CFG`;
+  - that rosnet's allocator exits the process when memory runs out, and for any request over 2 GiB.
+- **The reproducibility keys are four:** rosnet's version joins the release, the cyrius pin and the
+  target. NaN sign and payload are outside the promise. ADRs 0005, 0007 and 0009 carry dated
+  clarifications.
+- The comments on `ru_attn_fwd` and the decode path describe 0.7.0's descriptor instead of the
+  release before it.
+
 ## [0.8.0] - 2026-12-21
 
 0.8.x, the freeze candidate, opens on cyrius 6.7.24. On aarch64 the new toolchain's `f64_exp` is

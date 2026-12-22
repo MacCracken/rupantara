@@ -1,7 +1,7 @@
 # @public — causal multi-head self-attention FORWARD. Ported bit-identical from
 # attn11 `src/attn.cyr` (ru_attn_core_fwd + ru_attn_fwd), with the training-only paths
-# removed: no GPU fast-path, no bidirectional (diffusion) mask, no RoPE branch
-# (M1 is learned-absolute positions; RoPE is a later increment). Names + the
+# removed: no GPU fast-path and no bidirectional (diffusion) mask. RoPE is not in these
+# entries either: the model entries apply it to Q and K (blocks.cyr). Names + the
 # per-head arithmetic are kept IDENTICAL to attn11 so the eventual re-point is a
 # clean drop-in (extract-and-re-fold).
 #
@@ -164,18 +164,24 @@ fn _ru_attn_core(Qc, Kc, Vc, Pc, prow, concat, T, C, nh, nkv): i64 {
 # ---- forward (MHA / GQA) ----------------------------------------------------
 # x(T,C) -> out(T,C). Projects Q/K/V, runs the shared core, applies Wo. Bias
 # pointers bq/bk/bv/bo may be 0. pos_kind is carried for signature parity with
-# attn11; only 0 (learned-absolute) is implemented. RoPE (1) is still rejected here: its
-# base belongs in the config descriptor (0.7.x). Until then a llama-class attention is
-# composed from leaves (0.6.2): the projections, ru_rms_fwd on the head rows for QK-norm,
-# ru_rope_fwd on Q and K, ru_attn_core_fwd, ru_attn_gate_fwd, then Wo.
+# attn11; only 0 (learned-absolute) is implemented. RoPE (1) is rejected, because this
+# entry has no base argument. The model entries take RoPE from an extended descriptor
+# (0.7.0), and a llama-class attention can be composed from leaves: the projections,
+# ru_rms_fwd on the head rows for QK-norm, ru_rope_fwd on Q and K, ru_attn_core_fwd,
+# ru_attn_gate_fwd, then Wo.
 # rupantara uses rosnet's linear_fwd directly (attn11's qlinear_fwd is a pure
 # passthrough to it off the ternary path, so this is bit-identical).
 # Returns 0, RU_ERR_ARG() for pos_kind != 0 (through 0.5.1 a RoPE request silently ran
-# learned-absolute attention), or RU_ERR_CFG() for a shape the core cannot index —
-# both before anything is written. ar must hold ru_attn_arena_size(T, C, nh, nkv) f64.
+# learned-absolute attention) or a 0 weight, x, out or ar, and RU_ERR_CFG() for a shape
+# the core cannot index or whose arena or C x C weights would pass _RU_MAX_ELEMS() — all
+# before anything is written. (Through 0.8.0 a 0 pointer crashed and no size was checked.) ar must
+# hold ru_attn_arena_size(T, C, nh, nkv) f64.
 fn ru_attn_fwd(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kind): i64 {
     if (pos_kind != 0) { return RU_ERR_ARG(); }
     if (_ru_attn_dims_ok(T, C, nh, nkv) == 0) { return RU_ERR_CFG(); }
+    if (_ru_arena_c(T, C, nh, nkv) < 0 || _ru_mulc(C, C) < 0) { return RU_ERR_CFG(); }
+    if (Wq == 0 || Wk == 0 || Wv == 0 || Wo == 0) { return RU_ERR_ARG(); }
+    if (x == 0 || out == 0 || ar == 0) { return RU_ERR_ARG(); }
     var Ckv = nkv * (C / nh);
     var Qc = _ru_at_Qc(ar);
     var Kc = _ru_at_Kc(ar, T, C);

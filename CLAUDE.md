@@ -36,10 +36,13 @@ without depending on attn11-the-binary. Pure Cyrius. GPL-3.0-only.
   existing output (ADR 0009).
 - **Model entries validate, leaf kernels trust** (ADR 0003). The error codes are
   functions (`RU_ERR_*()`), not `const`, so the bundle compiles on pre-6.7 cyrius.
-- anukūlana calls the underscore layout helpers (`_cfg_*`, `_ru_o_*`, `_p_*`,
-  `_b?`, `_ru_blk_base`). Do not rename them (`docs/api.md`). Since 0.7.x they are
-  aliases of public snake_case names (`ru_cfg_*`, `ru_o_*`, `ru_p_*`; ADR 0006),
-  which new code uses.
+- The 35 underscore layout helpers (`_cfg_*`, `_ru_o_*`, `_p_*`, `_b?`, `_ru_blk*`)
+  are aliases of public snake_case names (`ru_cfg_*`, `ru_o_*`, `ru_p_*`; ADR 0006).
+  Keep them through 1.x: anukūlana's releases through 1.6.x call 29 of them. New
+  code uses the public names, as anukūlana does since 1.7.0.
+- **The surface is frozen for 1.0** (`STABILITY.md`). A new name starts with `ru_`,
+  `_ru_`, `RU_` or `_RU_`, and is documented in `docs/api.md` with every argument
+  and buffer size.
 - **Do not bump VERSION; do not run git** — the maintainer cuts releases. New
   work accretes under CHANGELOG `[Unreleased]`.
 

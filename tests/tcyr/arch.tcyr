@@ -125,7 +125,42 @@ fn test_rejects() {
     ok = ok + _rejected(r2);                    # a negative RoPE base
     var odd = _xcfg(9, 12, 5, 4, 2, 2, 20, 0, 0, 1);  # hd 3 under RoPE
     ok = ok + _rejected(odd);
-    assert_eq(ok, 16, "16 malformed descriptors: RU_ERR_CFG from ru_cfg_check and ru_model_fwd, logits untouched");
+    ok = ok + _rejected(_bad(9, 9007199254740992));   # eps N at 2^53: f64 would not hold it
+    var big = _bad(10, 1);
+    store64(big + 88, 9007199254740992);
+    ok = ok + _rejected(big);                   # a RoPE base at 2^53
+    assert_eq(ok, 18, "18 malformed descriptors: RU_ERR_CFG from ru_cfg_check and ru_model_fwd, logits untouched");
+    var top = _bad(10, 1);
+    store64(top + 72, 9007199254740991);
+    store64(top + 88, 9007199254740991);
+    assert_eq(ru_cfg_check(top), RU_OK(), "an eps N and a RoPE base of 2^53 - 1 are accepted");
+    # a plain descriptor whose attn_bias carries the marker (a field read from a file): never
+    # the extended form, so nothing past byte 64 is read. Slots 13 and 16 would switch on
+    # SwiGLU and the gate if they were.
+    var m = 0;
+    while (m < 2) {
+        var pl = t_alloc(24);
+        store64(pl + 13 * 8, 1); store64(pl + 16 * 8, 1);
+        ru_cfg_init(pl, 9, 12, 5, 2, 1, 2, 20, 353617790464 + m);
+        assert_eq(ru_cfg_ext(pl), 0, "ru_cfg_init never writes the extended marker");
+        assert_eq(ru_cfg_mlp_kind(pl) + ru_cfg_attn_gate(pl), 0, "and no slot past 7 is read");
+        assert_eq(_rejected(pl), 1, "and the descriptor is rejected");
+        m = m + 1;
+    }
+    # ru_cfg_init_ext with an attn_bias that is not 0 or 1 is rejected. Minus the marker used to
+    # cancel it and pass as a plain GPT-2 descriptor.
+    var bv = t_alloc(6);
+    store64(bv, -353617790464); store64(bv + 8, 1 - 353617790464); store64(bv + 16, 353617790464);
+    store64(bv + 24, -1); store64(bv + 32, 2); store64(bv + 40, -353617790462);
+    var rj = 0;
+    var q = 0;
+    while (q < 6) {
+        var xb = t_alloc(ru_cfg_slots());
+        ru_cfg_init_ext(xb, 9, 12, 5, 2, 1, 2, 20, load64(bv + q * 8));
+        rj = rj + _rejected(xb);
+        q = q + 1;
+    }
+    assert_eq(rj, 6, "ru_cfg_init_ext: an attn_bias that is not 0 or 1 is rejected");
     # the setters refuse a plain descriptor and write nothing past its 64 bytes
     var p = t_alloc(12);
     fill_sentinel(p, 12);

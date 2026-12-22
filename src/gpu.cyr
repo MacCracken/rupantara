@@ -34,14 +34,14 @@
 # Returns the number of tiles that executed on the GPU (0 = full CPU fallback, e.g. QEMU).
 
 # Tile scratch (module-global ⇒ N x u64 = 8N bytes): A,B,C are 8x8 f64 = 64 each; zbias is an 8-f64 zero.
-var lfg_a[64];
-var lfg_b[64];
-var lfg_c[64];
-var lfg_zbias[8];
+var _ru_lfg_a[64];
+var _ru_lfg_b[64];
+var _ru_lfg_c[64];
+var _ru_lfg_zbias[8];
 
 # Full CPU delegation for shapes the 8x8 tile path cannot represent (K > 8, or a
 # non-zero bias). Returns 0 = "no tile ran on the GPU", this file's existing contract.
-fn linear_fwd_gpu_cpu_peer(x, W, b, y, M, K, N): i64 {
+fn _ru_gpu_cpu_peer(x, W, b, y, M, K, N): i64 {
     linear_fwd(x, W, b, y, M, K, N);
     return 0;
 }
@@ -52,45 +52,45 @@ fn linear_fwd_gpu_cpu_peer(x, W, b, y, M, K, N): i64 {
 # so two threads must not call it at once.
 fn linear_fwd_gpu(x, W, b, y, M, K, N): i64 {
     # SELF-FALLBACK. The tile path below gathers a FIXED 8x8 block (`kk < 8`, `kr < 8`)
-    # with no k-tile loop, and substitutes `lfg_zbias` for `b`. So it can only represent
+    # with no k-tile loop, and substitutes `_ru_lfg_zbias` for `b`. So it can only represent
     # K <= 8 with no bias. Handed anything else it used to compute a WRONG answer
     # silently: K>8 dropped elements k=8..K-1 from the contraction, and a non-zero `b`
     # vanished entirely on every target. Both shapes now delegate the whole problem to
     # the CPU peer and report 0 GPU tiles — which is already this function's documented
     # meaning for "full CPU fallback". Pinned by test_gpu_self_fallback in
     # tests/tcyr/gpu.tcyr, which compares against linear_fwd element by element.
-    if (K > 8) { return linear_fwd_gpu_cpu_peer(x, W, b, y, M, K, N); }
-    if (b != 0) { return linear_fwd_gpu_cpu_peer(x, W, b, y, M, K, N); }
+    if (K > 8) { return _ru_gpu_cpu_peer(x, W, b, y, M, K, N); }
+    if (b != 0) { return _ru_gpu_cpu_peer(x, W, b, y, M, K, N); }
 
     # zero-bias vector for the CPU-fallback linear_fwd (this path is bias-free by contract; b is ignored).
     var z = 0;
-    while (z < 8) { store64(&lfg_zbias + z * 8, f64_from(0)); z = z + 1; }
+    while (z < 8) { store64(&_ru_lfg_zbias + z * 8, f64_from(0)); z = z + 1; }
 
     var gpu_tiles = 0;
     var mt = 0;
     while (mt < M) {
         var nt = 0;
         while (nt < N) {
-            # Gather the 8xK x-block (rows mt.., cols 0..K) into lfg_a as row-major 8x8, zero-padded.
+            # Gather the 8xK x-block (rows mt.., cols 0..K) into _ru_lfg_a as row-major 8x8, zero-padded.
             var i = 0;
             while (i < 8) {
                 var kk = 0;
                 while (kk < 8) {
                     var av = f64_from(0);
                     if (i < M - mt) { if (kk < K) { av = load64(x + ((mt + i) * K + kk) * 8); } }
-                    store64(&lfg_a + (i * 8 + kk) * 8, av);
+                    store64(&_ru_lfg_a + (i * 8 + kk) * 8, av);
                     kk = kk + 1;
                 }
                 i = i + 1;
             }
-            # Gather the Kx8 W-block (rows 0..K, cols nt..) into lfg_b as row-major 8x8, zero-padded.
+            # Gather the Kx8 W-block (rows 0..K, cols nt..) into _ru_lfg_b as row-major 8x8, zero-padded.
             var kr = 0;
             while (kr < 8) {
                 var j = 0;
                 while (j < 8) {
                     var bv = f64_from(0);
                     if (kr < K) { if (j < N - nt) { bv = load64(W + (kr * N + nt + j) * 8); } }
-                    store64(&lfg_b + (kr * 8 + j) * 8, bv);
+                    store64(&_ru_lfg_b + (kr * 8 + j) * 8, bv);
                     j = j + 1;
                 }
                 kr = kr + 1;
@@ -99,9 +99,9 @@ fn linear_fwd_gpu(x, W, b, y, M, K, N): i64 {
             # Dispatch on the GPU; fall back to CPU linear_fwd on the tile when unavailable.
             var used_gpu = 0;
             #ifdef CYRIUS_TARGET_AGNOS
-            if (syscall(83, &lfg_a, &lfg_b, &lfg_c) == 0) { used_gpu = 1; }
+            if (syscall(83, &_ru_lfg_a, &_ru_lfg_b, &_ru_lfg_c) == 0) { used_gpu = 1; }
             #endif
-            if (used_gpu == 0) { linear_fwd(&lfg_a, &lfg_b, &lfg_zbias, &lfg_c, 8, 8, 8); }
+            if (used_gpu == 0) { linear_fwd(&_ru_lfg_a, &_ru_lfg_b, &_ru_lfg_zbias, &_ru_lfg_c, 8, 8, 8); }
             else { gpu_tiles = gpu_tiles + 1; }
 
             # Scatter the 8x8 C-tile back into y (rows mt.., cols nt..), clipped to M,N.
@@ -111,7 +111,7 @@ fn linear_fwd_gpu(x, W, b, y, M, K, N): i64 {
                     var jj = 0;
                     while (jj < 8) {
                         if (jj < N - nt) {
-                            store64(y + ((mt + ii) * N + nt + jj) * 8, load64(&lfg_c + (ii * 8 + jj) * 8));
+                            store64(y + ((mt + ii) * N + nt + jj) * 8, load64(&_ru_lfg_c + (ii * 8 + jj) * 8));
                         }
                         jj = jj + 1;
                     }

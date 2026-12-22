@@ -2,8 +2,9 @@
 
 ## Supported versions
 
-rupantara is pre-1.0. Fixes land on `main` and ship in the next release. Only
-the latest release is supported.
+rupantara is a 1.0 freeze candidate. Fixes land on `main` and ship in the next
+release. Only the latest release is supported. [`STABILITY.md`](STABILITY.md)
+says what a fix may change.
 
 ## Reporting a vulnerability
 
@@ -34,25 +35,42 @@ ids and the decode positions.
   descriptor. It reads 192 bytes (`ru_cfg_slots()` i64) only when slot 7 carries the
   extended marker, which only `ru_cfg_init_ext` writes. The marker is a large magic
   value, so a malformed attn_bias (2–6, or any small value) is still rejected without a
-  read past byte 64. The setters refuse a plain descriptor and write nothing. A caller
-  who writes the marker into a 64-byte buffer by hand breaks this contract.
+  read past byte 64. The setters refuse a plain descriptor and write nothing.
+  - **A descriptor from a file:** pass its fields through `ru_cfg_init`, which never
+    writes the marker, so a hostile field is rejected. Through 0.8.0 it stored the
+    field as given, and a 64-byte descriptor carrying the marker was read 128 bytes past its
+    end.
+  - A caller who writes raw slots into a 64-byte buffer by hand must check
+    `ru_cfg_ext(cfg) == 0`, which reads only slot 7.
 - **Caller's contract.** The leaf kernels (`ru_ln_fwd`, `ru_attn_core_fwd`,
   `ru_head_fwd_row`, …) take dims and buffers on trust and check nothing, as
   rosnet's do. Each buffer must hold what `docs/api.md` says for its dims. A
   consumer that builds its own forward from them should run `ru_cfg_check`
   once.
+- **Overlap and mutation** are the caller's too. Outputs and scratch must not overlap
+  the inputs, and the descriptor, parameters and token ids must not change during a
+  call: they are checked once and read again.
 - **Parameter values** are not checked. NaN or Inf weights give NaN or Inf
   outputs, never an out-of-bounds access. `ru_argmax` on a NaN row returns 0.
-- **Memory.** `ru_model_fwd` and `ru_model_fwd_row` allocate per call from a
-  bump allocator that never frees. A long-running caller should use the `_s`
-  entries, which allocate nothing.
-- **Concurrency.** The forward entries keep no global state and are reentrant
-  on distinct buffers. `linear_fwd_gpu` is not reentrant, because its tile
+- **Memory.** `ru_model_fwd`, `ru_model_fwd_n` and `ru_model_fwd_row` allocate per
+  call from a bump allocator that never frees. A long-running caller should use the
+  `_s` entries, which allocate nothing.
+- **A valid config can still end the process.** rosnet's allocator prints a message
+  and exits when memory runs out, and for any single request over 2 GiB. A caller that
+  takes a config from an untrusted file should bound the sizing functions' counts
+  before allocating them.
+- **Concurrency.** The forward entries keep no global state that affects a result, and
+  are reentrant on distinct buffers. rosnet's `linear_fwd` fills a table of constants on
+  first use, with the same values from every thread. `linear_fwd_gpu` is not reentrant, because its tile
   scratch is module-global. It is experimental, outside the 1.x promise
   (ADR 0008), and no rupantara entry calls it.
 
 ## Audits
 
+- [`docs/audit/2026-12-21-audit.md`](docs/audit/2026-12-21-audit.md): the freeze
+  candidate's re-audit of what 0.6 and 0.7 added. It fixed a 64-byte descriptor read
+  past its end, two entries that crashed on a null pointer they were documented to
+  reject, and an extended descriptor that could silently become the plain one.
 - [`docs/audit/2026-11-09-audit.md`](docs/audit/2026-11-09-audit.md): the 0.5.2
   P(-1) sweep. It fixed a heap out-of-bounds write on decode past the context
   window, unchecked configs, and unbounded heap growth in decode loops.

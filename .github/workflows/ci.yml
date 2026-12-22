@@ -111,6 +111,18 @@ jobs:
         # here (no device), its tiling is pinned by tests/tcyr/gpu.tcyr.
         run: cyrius build programs/gpulayer.cyr build/gpulayer
 
+      - name: Cross-build for AGNOS
+        # Build-only: running needs a booted AGNOS kernel. STABILITY.md names AGNOS as a
+        # build-checked target, and attn11's AGNOS build compiles this bundle. The suites
+        # are what makes it a check: a call AGNOS lacks fails a build only where it is
+        # reachable, and the smoke program reaches no kernel.
+        run: |
+          cyrius build --agnos programs/smoke.cyr build/rupantara_smoke_agnos
+          cyrius build --agnos programs/gpulayer.cyr build/gpulayer_agnos
+          for f in tests/tcyr/*.tcyr; do
+            cyrius build --agnos "$f" "build/$(basename "$f" .tcyr)_agnos" || exit 1
+          done
+
       - name: Test (CPU-only suites)
         run: |
           for f in tests/tcyr/*.tcyr; do cyrius test "$f" || exit 1; done
@@ -211,7 +223,7 @@ jobs:
       - name: Check required files
         run: |
           MISSING=0
-          for f in README.md CHANGELOG.md VERSION cyrius.cyml LICENSE SECURITY.md dist/rupantara.cyr; do
+          for f in README.md CHANGELOG.md VERSION cyrius.cyml LICENSE SECURITY.md STABILITY.md dist/rupantara.cyr; do
             if [ -f "$f" ]; then echo "  OK: $f"; else echo "  MISSING: $f"; MISSING=1; fi
           done
           for f in CONTRIBUTING.md; do

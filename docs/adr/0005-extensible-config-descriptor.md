@@ -129,3 +129,15 @@ GPT-2 default.**
 - **Keep `pos_emb` under RoPE**, which would make attn11's layout identical. Rejected:
   it costs T·C parameters per imported model, while the parity test can repack for
   free.
+
+## Clarifications (2026-12-21, the freeze review)
+
+- **`ru_cfg_slots()` returns 24 throughout 1.x.** The neutral consequence above could be
+  read as letting it grow. A larger form would have a second marker value and its own init
+  and size functions, because a consumer stores these slots in files and compares them.
+- **The marker cannot be written or cancelled through a field.** `ru_cfg_init` stores an
+  `attn_bias` that carries the marker as 2, and `ru_cfg_init_ext` stores any `attn_bias`
+  other than 0 or 1 as 2. `ru_cfg_check` rejects both. Through 0.8.0 the first made a
+  64-byte descriptor read as the 192-byte form, and the second could turn an extended
+  descriptor into a valid plain one.
+- **The 2^53 bound is enforced** by `ru_cfg_check`, for every slot.

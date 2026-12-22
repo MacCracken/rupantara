@@ -62,11 +62,11 @@ public `ru_` name, with the old underscore names kept as aliases.
 aarch64 outputs that use it move in their last bits (at most 1.1e-14 in the golden dump), and x86_64
 keeps every bit.
 
-**331 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
+**349 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
 and 22 benchmarks.
-Start with [`docs/api.md`](docs/api.md). See also
-[`docs/benchmarks.md`](docs/benchmarks.md), [`SECURITY.md`](SECURITY.md) and
-the [audit](docs/audit/2026-11-09-audit.md).
+Start with [`docs/api.md`](docs/api.md), then [`STABILITY.md`](STABILITY.md) for what
+1.x promises. See also [`docs/benchmarks.md`](docs/benchmarks.md),
+[`SECURITY.md`](SECURITY.md) and the audits in [`docs/audit/`](docs/audit/).
 
 **Re-fold + parity (2026-07-02):** attn11 **consumes** rupantara's leaf ops
 (`ru_ln_fwd`, `ru_gelu_fwd`, `ru_attn_core_fwd`) — its full 1049 grad-check suite is
