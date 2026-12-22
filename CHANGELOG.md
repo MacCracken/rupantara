@@ -6,6 +6,48 @@ surface is still moving, no API freeze until v1.0).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-21
+
+0.8.x, the freeze candidate, opens on cyrius 6.7.24. On aarch64 the new toolchain's `f64_exp` is
+more accurate and moves the outputs that use it, so this is a minor release (ADR 0009). No signature
+or behaviour changes, and x86_64 keeps every bit.
+
+### Numerical changes
+
+- **aarch64: every output that goes through `f64_exp` moves in its last bits.** cyrius 6.7.21
+  replaced the aarch64 `f64_exp` polyfill (fdlibm's kernel, which misrounded about 10 % of
+  results) with Arm's table-driven one (about 0.1 %). The softmax calls it, and so do the
+  sigmoid, SwiGLU and the attention gate.
+  - **How much:** 2,302 of the golden dump's 14,514 values, in 24 of its 27 cases.
+    - In the softmax and sigmoid sweeps a value moves by at most 1 and 2 ulp.
+    - The largest move is 6,144 ulp, 8.2e-13 relative: a logit of -8.2e-4 in `model gqa-3blk`,
+      small through cancellation. The largest absolute move is 1.1e-14.
+  - **The cases:**
+    - `model`: `mha-nobias`, `mha-bias`, `gqa-3blk`, `mqa`, `odd-v37-c24`, `c64-gqa`;
+    - `attn-core`: `mha-hd4`, `gqa-hd3`, `mqa-hd6`;
+    - `attn`: `mha-hd6-bias`; `block`: `mha-hd5`;
+    - `embed-head`: `c7-n4`, `c16-n5`;
+    - `leaf`: `odd`, `8`, `33x71`;
+    - `sweep gelu-softmax` and `sigmoid sweep`;
+    - `modern`: `c12-hd6-mqa`, `c16-hd4-gqa`;
+    - `model-x`: `llama-gqa`, `all-bias-mqa`, `qkn-gate-learned`, `eps1e6-base500k`.
+  - **The cause is that function alone:** with 6.7.20's `f64_exp` put back, 6.7.24 passes the
+    0.7.1 dump.
+  - **The targets agree more often:** 5 of 801 softmax-sweep values now differ from x86_64
+    (75), and 3 of 801 sigmoid values, by at most 1 ulp (37, by up to 2).
+- **x86_64: nothing moves.** Its `f64_exp` is the x87 instruction, and its dump is byte-identical.
+
+### Changed
+
+- **Toolchain: cyrius `6.7.18` → `6.7.24`**, the last 6.7.x release. No source change apart from the
+  version; `rosnet` stays at 1.4.1.
+- `tests/golden/aarch64.txt` is re-blessed with `make golden-bless`.
+
+### Docs
+
+- `docs/api.md`'s reproducibility section has the new pin range and the new differences between
+  the targets.
+
 ## [0.7.1] - 2026-12-15
 
 The last three 0.7.x decisions, which complete 0.7.x: the allocating entries, where the

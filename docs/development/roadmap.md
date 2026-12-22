@@ -7,7 +7,7 @@
 > training, not tensors, not the importer. Pre-1.0: surface may move, no freeze
 > until v1.0.
 
-## Where it stands (0.7.1)
+## Where it stands (0.8.0)
 
 The GPT-2-shaped forward and KV-cache decode are done. That covers MHA/GQA/MQA
 attention, the GELU MLP, LayerNorm, learned positions and the weight-tied head.
@@ -41,6 +41,9 @@ Every existing output keeps its bits.
 config, which lets the model entries run the llama-class block, and public names
 for the layout helpers. 0.7.1 recorded the other three decisions: the allocating
 entries, the GPU path, and the reproducibility promise. 0.7.x is complete.
+
+0.8.0 opened the freeze candidate on cyrius 6.7.24, with a numerical change on
+aarch64 and none on x86_64. The 0.8.x items below are still to do.
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 

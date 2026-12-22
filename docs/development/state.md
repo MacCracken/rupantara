@@ -1,9 +1,14 @@
 # rupantara — Current State
 
-> **Last refresh**: 2026-12-15 (0.7.1) | **Cadence**: every release.
+> **Last refresh**: 2026-12-21 (0.8.0) | **Cadence**: every release.
 > `CLAUDE.md` is preferences/process; this file is volatile state.
 
 ## Version
+
+**0.8.0 (2026-12-21):** opens the freeze candidate on cyrius 6.7.24.
+- **A numerical change on aarch64:** cyrius 6.7.21's more accurate `f64_exp` moves 2,302 of the
+  golden dump's 14,514 values, by at most 1.1e-14. `tests/golden/aarch64.txt` is re-blessed.
+- **x86_64 keeps every bit.** No signature or behaviour changed.
 
 **0.7.1 (2026-12-15):** the last three 0.7.x decisions, as Accepted ADRs.
 - **0007:** the allocating entries stay as the one-shot convenience.
@@ -127,7 +132,7 @@ benchmarks. fmt, lint, vet and doc are clean.
 
 ## Toolchain
 
-Cyrius pin **6.7.18** (`cyrius.cyml`). Dependencies:
+Cyrius pin **6.7.24** (`cyrius.cyml`). Dependencies:
 
 - `math` (`f64_exp`, `F64_PI`) and `ganita` (`f64_tanh`), both stdlib;
 - **`rosnet` 1.4.1** (`linear_fwd` and the tensor helpers) via
@@ -136,9 +141,11 @@ Cyrius pin **6.7.18** (`cyrius.cyml`). Dependencies:
 - On an AVX2 CPU, `linear_fwd` takes rosnet 1.4.1's 256-bit path (`vmulpd` +
   `vaddpd`, unfused). rupantara's golden dump is byte-identical on it.
 
-**Bits across pins** (measured 2026-11-09):
+**Bits across pins:**
 
-- **6.6.20 → 6.7.18:** identical.
+- **6.7.18 → 6.7.24** (measured 2026-12-21): identical on x86_64. On aarch64 6.7.21 replaced
+  `f64_exp`, and what uses it moves (0.8.0's numerical change).
+- **6.6.20 → 6.7.18** (this and the next measured 2026-11-09): identical.
 - **6.6.2 → 6.6.20:** GELU moves. cyrius 6.6.13 replaced `f64_tanh` with
   fdlibm's `expm1` form, so GELU differs by up to 2 ulp and model outputs by up
   to 2.7e-13 relative. `f64_exp`, LayerNorm, softmax and `linear_fwd` are
@@ -152,7 +159,7 @@ Cyrius pin **6.7.18** (`cyrius.cyml`). Dependencies:
 
 ## Build artifacts
 
-- `programs/smoke.cyr` → `build/rupantara_smoke` (link-check; 42,880 B with DCE: rosnet 1.4.1's `simd` leaf and AVX2 path).
+- `programs/smoke.cyr` → `build/rupantara_smoke` (link-check; 25,112 B with DCE: rosnet 1.4.1's `simd` leaf and AVX2 path).
 - `dist/rupantara.cyr`: the distlib bundle for consumers (`[deps.rupantara]`).
   The sidecar is `math` and `ganita`. It compiles under cyrius 6.6.2.
 - `tests/rupantara.fcyr` (fuzz) and `tests/rupantara.bcyr` (bench).
@@ -186,30 +193,18 @@ Done in the consumers since 0.5.2:
 Open: none for 0.6.x. The consumer releases are prepared for the maintainer to
 tag.
 
-Open from 0.6.2 (each needs the maintainer's go):
+Done since 0.7.1: **both consumers are on it.** attn11 1.18.2 runs its modern block on the leaves,
+with eight modern configurations in `test_rupantara_parity`. anukūlana 1.7.0 calls only the public
+names, and its 1.8.0 imports the llama architecture through the extended descriptor.
 
-- **attn11: re-fold the modern block onto the 0.6.2 leaves.** `rms_fwd`,
-  `rope_apply_fwd`, `swiglu_fwd` and the gate become calls to `ru_rms_fwd`
-  (eps `ru_rms_eps()`), `ru_rope_fwd` (base `ru_rope_base()`), `ru_swiglu_fwd`
-  and `ru_attn_gate_fwd`. rupantara's `modern` suite already holds each to
-  attn11 1.18.1's code, bit for bit.
-Open from 0.7.x (each needs the maintainer's go):
-
-
-- **Both consumers: move `[deps.rupantara]` to 0.7.1.** It is additive over
-  0.6.1: nothing they call changed, and every output keeps its bits.
-
-- **attn11: add modern configs to `test_rupantara_parity`** once it re-folds.
-  It will need a repack around `pos_emb` under RoPE, as `tests/tcyr/arch.tcyr`
-  does.
-- **anukūlana: move to the public `ru_` names** in the release that adopts
-  0.7.0. For its llama import, allocate `ru_cfg_slots()` i64 and use
-  `ru_cfg_init_ext`.
+Open: nothing for 0.8.0. A consumer can move to it at any time: it compiles the same code, at its
+own pin.
 
 ## Next
 
 [`roadmap.md`](roadmap.md) plans 0.6 → 1.0. **0.6.x is complete**: rupantara
 0.6.0 and 0.6.1, with both consumers moved (attn11 1.15.3, anukūlana 1.5.1).
 **0.7.x is complete.** 0.7.0 shipped the extensible config and the public layout
-names, and 0.7.1 the other three decisions (ADRs 0007–0009, all Accepted). Next is **0.8.x**, the freeze candidate:
+names, and 0.7.1 the other three decisions (ADRs 0007–0009, all Accepted). **0.8.x**, the freeze candidate,
+is open. Left in it:
 `STABILITY.md`, a re-audit of what 0.6–0.7 added, and `1.0.0-rc` tags.

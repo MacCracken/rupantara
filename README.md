@@ -58,6 +58,10 @@ public `ru_` name, with the old underscore names kept as aliases.
   and a patch release moves no existing output. `make golden-diff` reviews a
   re-bless.
 
+0.8.0 opens the freeze candidate on cyrius 6.7.24, whose aarch64 `f64_exp` is more accurate. The
+aarch64 outputs that use it move in their last bits (at most 1.1e-14 in the golden dump), and x86_64
+keeps every bit.
+
 **331 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
 and 22 benchmarks.
 Start with [`docs/api.md`](docs/api.md). See also
@@ -75,7 +79,7 @@ bit-identical** to attn11's `model_forward` on identical params
 per-layer K/V caches + `ru_argmax` greedy next-token. See
 [`docs/development/roadmap.md`](docs/development/roadmap.md) +
 [`docs/development/refold-plan.md`](docs/development/refold-plan.md). The Cyrius
-pin is in `cyrius.cyml` (6.7.18 as of 0.7.1).
+pin is in `cyrius.cyml` (6.7.24 as of 0.8.0).
 
 ## Build & test
 

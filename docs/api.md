@@ -1,4 +1,4 @@
-# rupantara API (0.7.1)
+# rupantara API (0.8.0)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
@@ -247,7 +247,7 @@ holds its value to the layout above, so a rename or a moved field fails
 | `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
 | `ru_block_fwd(cfg, pblk, xin, xout, …, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. Safe in place. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and its `Pc` holds the block's probabilities afterwards. |
 | `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the tile count. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.7.1 → 701) |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.8.0 → 800) |
 
 ## The modern-block leaves (0.6.2)
 
@@ -317,15 +317,19 @@ the cyrius pin and the target. The 1.x policy is
   and ≥ 6.6.13, and model outputs by up to about 3e-13 relative. Nothing else in
   the forward moved: `f64_exp`, LayerNorm, softmax and `linear_fwd` are
   bit-identical from 6.6.2 through 6.7.18. Measured 2026-11-09: 0.5.1 built at
-  6.6.2 against 6.7.18.
+  6.6.2 against 6.7.18. cyrius **6.7.21** replaced aarch64's `f64_exp`, again an
+  accuracy fix: the softmax and the sigmoid move by up to 1 and 2 ulp there, and
+  model outputs by up to 8.2e-13 relative. On x86_64 nothing moves from 6.7.18
+  through 6.7.24.
 - **Across targets (x86_64 and aarch64): not promised; each has its own golden
   file.**
   - **What differs:**
     - **Packed multiply-add:** cyrius fuses it on aarch64 (FMLA), while x86_64
       runs `mulpd` then `addpd`. The attention dot products and rosnet's
       `linear_fwd` inherit that, and so SwiGLU and the gate inherit it.
-    - **`f64_exp`:** it differs by at most 1 ulp, in 75 of 801 values of the
-      golden softmax sweep. The sigmoid differs by at most 2 ulp (37 of 801).
+    - **`f64_exp`:** it differs by at most 1 ulp, in 5 of 801 values of the
+      golden softmax sweep. The sigmoid differs by at most 1 ulp (3 of 801).
+      (75 and 37 before cyrius 6.7.21.)
   - **What matches,** observed and not promised:
     - **GELU,** over its whole range.
     - **RMSNorm.**
