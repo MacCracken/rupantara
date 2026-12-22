@@ -287,7 +287,7 @@ fn test_attn_fwd_rejects(): i64 {
       "ru_attn_fwd: pos_kind = 1 (RoPE, not implemented) rejected");
     assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, T, C, 0, 1, 0), RU_ERR_CFG(),
       "ru_attn_fwd: nh = 0 rejected");
-    # an arena past 2^56 elements (nh * T * T), and each 0 pointer in turn (0.8.x: these crashed)
+    # an arena past 2^56 elements (nh * T * T), and each 0 pointer in turn (through 0.8.0 these crashed)
     assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, 1073741824, 1024, 1024, 1, 0), RU_ERR_CFG(),
       "ru_attn_fwd: an arena past 2^56 elements rejected");
     assert_eq(ru_attn_fwd(I, 0, I, 0, I, 0, I, 0, x, out, ar, 1, 2147483648, 1, 1, 0), RU_ERR_CFG(),

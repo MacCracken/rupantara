@@ -1,11 +1,10 @@
-# rupantara API (0.8.0)
+# rupantara API (1.0.0)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
 `[deps.rosnet]` (rupantara calls rosnet's `linear_fwd`, `t_alloc` and `t_zero`).
-**Frozen for 1.0** (the freeze candidate). From 1.0.0 this surface is the 1.x
-promise in [`STABILITY.md`](../STABILITY.md); until then it changes only to fix
-a defect. `linear_fwd_gpu` is outside it.
+**Frozen since 1.0.0:** this surface is the 1.x promise in
+[`STABILITY.md`](../STABILITY.md). `linear_fwd_gpu` is outside it.
 
 ## Conventions
 
@@ -281,7 +280,7 @@ contents afterwards.
 | `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted, `logits(M,V)` to `probs(M,V)`. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
 | `ru_block_fwd(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1, m2, r2, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. `pblk` is the block's byte address, `params + ru_blk_base(cfg, L) * 8`. `xout` may be `xin`. Scratch: `a`, `attn_out`, `b` and `mlp_out` `(T,C)` each, `fc` and `gg` `(T,F)` each, `m1`, `r1`, `m2` and `r2` `(T)` each. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and afterwards the block's probabilities `Pc(nh,T,T)` at element `T*C + 2*T*Ckv`. On the GPT-2 block it returns `ru_attn_fwd`'s code when that refuses, with `xout` untouched. |
 | `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the number of tiles the GPU ran, 0 when the CPU did the work. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (0.8.0 → 800) |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (1.0.0 → 10000) |
 
 ## The modern-block leaves (0.6.2)
 

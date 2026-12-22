@@ -1,9 +1,7 @@
 # Stability Policy
 
 `rupantara` follows [SemVer](https://semver.org/). This document is the 1.x
-promise. **It takes effect at 1.0.0.** Until then the surface below is the
-freeze candidate: it changes only to fix a defect, and the CHANGELOG names any
-such change.
+promise, in effect since 1.0.0.
 
 ## Frozen at 1.0
 

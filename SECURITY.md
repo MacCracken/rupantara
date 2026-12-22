@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-rupantara is a 1.0 freeze candidate. Fixes land on `main` and ship in the next
-release. Only the latest release is supported. [`STABILITY.md`](STABILITY.md)
+Fixes land on `main` and ship in the next patch release. Only the latest 1.x
+release is supported. [`STABILITY.md`](STABILITY.md)
 says what a fix may change.
 
 ## Reporting a vulnerability

@@ -40,7 +40,7 @@ without depending on attn11-the-binary. Pure Cyrius. GPL-3.0-only.
   are aliases of public snake_case names (`ru_cfg_*`, `ru_o_*`, `ru_p_*`; ADR 0006).
   Keep them through 1.x: anukūlana's releases through 1.6.x call 29 of them. New
   code uses the public names, as anukūlana does since 1.7.0.
-- **The surface is frozen for 1.0** (`STABILITY.md`). A new name starts with `ru_`,
+- **The surface is frozen since 1.0.0** (`STABILITY.md`). A new name starts with `ru_`,
   `_ru_`, `RU_` or `_RU_`, and is documented in `docs/api.md` with every argument
   and buffer size.
 - **Do not bump VERSION; do not run git** — the maintainer cuts releases. New

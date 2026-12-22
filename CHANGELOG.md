@@ -1,14 +1,19 @@
 # Changelog
 
 All notable changes to `rupantara` are documented here. Format follows
-[Keep a Changelog](https://keepachangelog.com/); SemVer (pre-1.0 — the public
-surface is still moving, no API freeze until v1.0).
+[Keep a Changelog](https://keepachangelog.com/); SemVer, with the 1.x promise in
+[`STABILITY.md`](STABILITY.md).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-21
 
-The freeze candidate's documents and its security re-audit
-([`docs/audit/2026-12-21-audit.md`](docs/audit/2026-12-21-audit.md)). It fixes one read past a
-buffer and four input checks. No signature changed, and no output bit moved on either target.
+The surface is frozen. [`STABILITY.md`](STABILITY.md) is the 1.x promise, and `docs/api.md` documents
+all of it. A security re-audit of what 0.6 and 0.7 added
+([`docs/audit/2026-12-21-audit.md`](docs/audit/2026-12-21-audit.md)) fixes one read past a buffer and
+four input checks.
+
+**Upgrading from 0.8.0 needs no code change** for a consumer of the documented surface. No signature
+changed, and no output bit moved on either target. Some invalid inputs that crashed or were accepted
+now return an error code.
 
 ### Security
 
@@ -43,14 +48,14 @@ buffer and four input checks. No signature changed, and no output bit moved on e
 ### Added
 
 - **[`STABILITY.md`](STABILITY.md),** the 1.x promise: the frozen surface, what each bump means, the
-  numerical policy, the supported targets, the reserved name prefixes, and what is outside it. It
-  takes effect at 1.0.0. CI requires the file.
+  numerical policy, the supported targets, the reserved name prefixes, and what is outside it. CI
+  requires the file.
 - **CI builds every suite for AGNOS** (`make build-agnos`), build only. attn11's AGNOS build relies on
   the bundle, and nothing here checked it.
 
 ### Docs
 
-- **`docs/api.md` is marked frozen for 1.0,** and gives what the freeze needs:
+- **`docs/api.md` is marked frozen,** and gives what the freeze needs:
   - the full argument lists of `ru_block_fwd` and `ru_attn_fwd_row`, and every leaf kernel's buffer
     sizes and outputs;
   - the values attn11 parity covers;

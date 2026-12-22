@@ -1,13 +1,13 @@
-# rupantara — Roadmap (0.6 → 1.0, then the backlog)
+# rupantara — Roadmap (0.6 → 1.0, complete, then the backlog)
 
 > **For a secondary agent picking this up cold.** Self-contained plan. Read this
 > + `CLAUDE.md` (conventions) + `docs/adr/0001-rupantara-scope.md` (scope) +
 > `docs/api.md` (the surface) + `docs/development/state.md` (where it stands).
 > rupantara is the transformer **forward** library extracted from attn11 — not
-> training, not tensors, not the importer. Pre-1.0: surface may move, no freeze
-> until v1.0.
+> training, not tensors, not the importer. The surface is frozen since 1.0.0
+> (`STABILITY.md`).
 
-## Where it stands (0.8.0)
+## Where it stands (1.0.0)
 
 The GPT-2-shaped forward and KV-cache decode are done. That covers MHA/GQA/MQA
 attention, the GELU MLP, LayerNorm, learned positions and the weight-tied head.
@@ -43,8 +43,9 @@ for the layout helpers. 0.7.1 recorded the other three decisions: the allocating
 entries, the GPU path, and the reproducibility promise. 0.7.x is complete.
 
 0.8.0 opened the freeze candidate on cyrius 6.7.24, with a numerical change on
-aarch64 and none on x86_64. The freeze documents and the re-audit are done,
-unreleased. The release candidates are what is left of 0.8.x.
+aarch64 and none on x86_64. 1.0.0 froze the surface, with `STABILITY.md` and a
+re-audit.
+
 Completed work is recorded in `CHANGELOG.md` and `docs/development/state.md`,
 not here.
 
@@ -159,9 +160,9 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
   - **⚠ Cross-repo** (the maintainer's go): attn11's parity test gains modern
     configs when it re-folds, and anukūlana moves to the public names.
 
-**0.7.x is complete** (2026-12-15): every decision is recorded and accepted. Next is 0.8.x.
+**0.7.x is complete** (2026-12-15): every decision is recorded and accepted.
 
-## 0.8.x — freeze candidate
+## 0.8.x — freeze candidate (complete, shipped in 1.0.0)
 
 - **✅ `STABILITY.md`** (2026-12-21), the 1.x promise. It covers signatures, error
   codes, the packed layout, the config descriptor, and the reproducibility policy
@@ -171,18 +172,17 @@ Done 2026-11-09. Shipped in rupantara 0.6.0 and 0.6.1; recorded in `CHANGELOG.md
   64-byte descriptor read past its end and four input checks. `SECURITY.md` is
   updated. attn11 1.19.0's and anukūlana 1.10.1's suites pass on the result.
 - **✅ A complete CHANGELOG** for 0.x: every tag has its section.
-- **Release candidates:** cut `1.0.0-rc.N` tags (`release.yml` accepts them),
-  and run attn11 and anukūlana against each one. **⚠ Cross-repo:** needs the
-  maintainer's go. CI's version check accepts an rc `VERSION`; for it
-  `rupantara_version()` returns the final number (10000).
+- **No release candidates** (the maintainer's decision, 2026-12-21). Both consumers
+  ran against the exact 1.0.0 bundle before the cut, and repairs ship as patches.
 
 ## 1.0.0 — the cut
 
-- [ ] API frozen and documented (`docs/api.md` + `STABILITY.md`)
-- [ ] ≥1 downstream consumer green on a real model (anukūlana, GPT-2)
-- [ ] attn11 parity re-proven on the release candidate
-- [ ] CHANGELOG complete
-- [ ] the maintainer bumps VERSION → 1.0.0 and tags
+- [x] API frozen and documented (`docs/api.md` + `STABILITY.md`)
+- [x] ≥1 downstream consumer green on a real model: anukūlana on GPT-2, SmolLM2 and
+  TinyLlama (`state.md`)
+- [x] attn11 parity re-proven on the 1.0.0 bundle (attn11 1.19.0)
+- [x] CHANGELOG complete
+- [x] VERSION 1.0.0, the maintainer's number
 
 These criteria were already met in 0.5.2 and are not repeated above: attn11
 parity, decode equal to batch, fuzz and bench, and the security audit with

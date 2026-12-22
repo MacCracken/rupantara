@@ -62,6 +62,10 @@ public `ru_` name, with the old underscore names kept as aliases.
 aarch64 outputs that use it move in their last bits (at most 1.1e-14 in the golden dump), and x86_64
 keeps every bit.
 
+**1.0.0 freezes the surface.** [`STABILITY.md`](STABILITY.md) is the 1.x promise. A security
+re-audit fixed a config read past its end and four input checks. No signature changed, and
+every output keeps its 0.8.0 bits on both targets.
+
 **349 assertions** pass on x86_64 and aarch64, plus a 20,000-round fuzz harness
 and 22 benchmarks.
 Start with [`docs/api.md`](docs/api.md), then [`STABILITY.md`](STABILITY.md) for what
@@ -79,7 +83,7 @@ bit-identical** to attn11's `model_forward` on identical params
 per-layer K/V caches + `ru_argmax` greedy next-token. See
 [`docs/development/roadmap.md`](docs/development/roadmap.md) +
 [`docs/development/refold-plan.md`](docs/development/refold-plan.md). The Cyrius
-pin is in `cyrius.cyml` (6.7.24 as of 0.8.0).
+pin is in `cyrius.cyml` (6.7.24 as of 1.0.0).
 
 ## Build & test
 
