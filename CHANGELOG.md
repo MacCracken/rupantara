@@ -4,6 +4,42 @@ All notable changes to `rupantara` are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); SemVer, with the 1.x promise in
 [`STABILITY.md`](STABILITY.md).
 
+## [1.1.0] - 2026-12-30
+
+Prompts are read about twice as fast. Two new entries leave out the logits nobody reads. The surface
+only grew, and no output bit moved on either target.
+
+### Added
+
+- **`ru_model_fwd_row_kv_s(cfg, params, tok, pos, kv, scratch)`**, the decode step without logits, for
+  every prompt token but the last. It appends the token's K and V, bit-identical to what
+  `ru_model_fwd_row_s` appends, and stops as soon as the last block's are in the cache. So it skips the
+  final norm, the head, and the last block's attention and MLP.
+- **`ru_model_fwd_last_s(cfg, params, tokens, n, logits, scratch)`**, the batch forward for the last
+  row's logits alone: `V` values instead of `n * V`.
+- Both check their arguments like every model entry, and write nothing on a rejection. `docs/api.md`
+  shows the loop that feeds a prompt.
+- Five `make bench` rows that feed a prompt the old way and the new.
+- `tests/tcyr/prompt.tcyr` (72 assertions), 22 more in `guard.tcyr`, and fuzz property P12.
+
+### Performance
+
+In one `make bench` session (2026-12-30, Ryzen 7 5800H, a busy machine, medians of 3):
+
+| Prompt | Logits at every step | At the last step | |
+|---|---:|---:|---:|
+| GPT-2 small's sizes, 128 tokens | 10.63 s | 5.00 s | 2.13× |
+| llama-class, 2 blocks, 64 tokens | 70.4 ms | 27.9 ms | 2.52× |
+| GPT-2 small's sizes, 128 tokens as one batch | 9.92 s | 4.78 s | 2.07× |
+
+### Changed
+
+- **Built and tested with rosnet 1.5.0** (was 1.4.1), which needs cyrius 6.7.21 or later. The source
+  still builds with 1.4.1, and all 13 suites pass with either. The `duplicate fn 'f64_is_finite'`
+  warning is gone.
+- **`dist/rupantara.deps` no longer names `math`,** because rosnet 1.5.0's own list does. A consumer
+  that stays on an older rosnet and doesn't list `math` must add it, or take rosnet 1.5.0.
+
 ## [1.0.0] - 2026-12-21
 
 The surface is frozen. [`STABILITY.md`](STABILITY.md) is the 1.x promise, and `docs/api.md` documents

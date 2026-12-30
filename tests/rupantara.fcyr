@@ -28,7 +28,11 @@
 #      1.18.1's model_forward over the same weights repacked, bit for bit
 #   P11 one malformed extended slot: rejected by ru_cfg_check and the decode step, with
 #      the KV cache and the logits untouched
-# P8 and P9 draw from their own splitmix64 stream, and P10 and P11 from a third, so P1-P7
+#   P12 (1.1.0) on P1's plain models and P10's extended ones, with P6's and P10's run length
+#      n as the prompt: ru_model_fwd_row_kv_s for tokens 0..n-2, then ru_model_fwd_row_s to
+#      the window's end, == the batch rows and the KV cache of a decode with logits at
+#      every step; ru_model_fwd_last_s == row n-1; all bit for bit
+# P12 draws nothing. P8 and P9 draw from their own splitmix64 stream, and P10 and P11 from a third, so P1-P7
 # see exactly the inputs they saw in 0.6.1, and P8-P9 those of 0.6.2.
 # 20,000 rounds; the bump heap is rewound each round (alloc_reset), so memory stays
 # flat. Seeded (splitmix64), so a failure reproduces exactly; the failing round and the
@@ -85,7 +89,37 @@ fn fz_tokens(cfg): i64 {
     return tok;
 }
 
-# P1 + P2 + P4 on one random model
+# P12: a prompt of n tokens without the logits nobody reads, on dirty scratch. l0 holds the
+# batch logits, kv0 the cache of a full decode with logits at every step.
+fn fz_prompt(cfg, params, tok, n, l0, kv0, round): i64 {
+    var V = ru_cfg_v(cfg);
+    var T = ru_cfg_t(cfg);
+    var nkvc = ru_decode_kv_count(cfg);
+    var kv = t_alloc(nkvc + 1);
+    var nds = ru_decode_scratch_count(cfg);
+    var ds = t_alloc(nds); fill_dirty(ds, nds);
+    var row = t_alloc(V);
+    var d = 0;
+    var pos = 0;
+    while (pos < n - 1) {
+        d = d + (ru_model_fwd_row_kv_s(cfg, params, load64(tok + pos * 8), pos, kv, ds) != 0);
+        pos = pos + 1;
+    }
+    while (pos < T) {
+        ru_model_fwd_row_s(cfg, params, load64(tok + pos * 8), pos, kv, row, ds);
+        d = d + bits_diff(row, l0 + pos * V * 8, V);
+        pos = pos + 1;
+    }
+    fz_check(d == 0, round, "P12 a prompt without logits: a later row != the batch row");
+    fz_check(bits_diff(kv, kv0, nkvc) == 0, round, "P12 a prompt without logits: another KV cache");
+    var ns = ru_model_scratch_count(cfg);
+    var sc = t_alloc(ns); fill_dirty(sc, ns);
+    ru_model_fwd_last_s(cfg, params, tok, n, row, sc);
+    fz_check(bits_diff(row, l0 + (n - 1) * V * 8, V) == 0, round, "P12 ru_model_fwd_last_s != row n-1");
+    return 0;
+}
+
+# P1 + P2 + P4 + P6 + P12 on one random model
 fn fz_model(round): i64 {
     var cfg = fz_cfg();
     fz_check(ru_cfg_check(cfg) == 0, round, "a generated config was rejected");
@@ -134,6 +168,7 @@ fn fz_model(round): i64 {
     fz_check(sentinel_intact(l2 + n * V * 8, (T - n) * V) == 1, round, "P6 ru_model_fwd_n_s wrote past row n");
     ru_model_fwd_n(cfg, params, tn, n, l1, 0);
     fz_check(bits_diff(l1, l0, n * V) == 0, round, "P6 ru_model_fwd_n rows != ru_model_fwd rows");
+    fz_prompt(cfg, params, tok, n, l0, kv, round);
     # P4: bounded params against the naive forward
     fill_det(params, np, round);
     ru_model_fwd(cfg, params, tok, l0, 0);
@@ -333,6 +368,7 @@ fn fz_arch(round): i64 {
         pos = pos + 1;
     }
     fz_check(d == 0, round, "P10 dirty scratch, a prefix or a decode row != ru_model_fwd");
+    fz_prompt(cfg, params, tok, n, l0, kv, round);
     # bounded params: the naive forward, and attn11's model_forward at its eps and base
     fill_det(params, np, round);
     ru_model_fwd(cfg, params, tok, l0, 0);
@@ -453,7 +489,7 @@ fn main(): i64 {
     }
     _say("rupantara fuzz: ");
     fmt_int(rounds);
-    _say(" rounds x 11 properties, seeds 0x5EED00000502 / 0602 / 0700, failures: ");
+    _say(" rounds x 12 properties, seeds 0x5EED00000502 / 0602 / 0700, failures: ");
     fmt_int(_fz_fail);
     _say(_nl);
     if (_fz_fail != 0) { return 1; }

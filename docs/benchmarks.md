@@ -192,3 +192,23 @@ extended descriptor, one `make bench` run:
 - **The GPT-2 rows read 5–8% slower than in the 0.6.2 run, kernels included.**
   0.7.0 adds a handful of descriptor reads per block to the GPT-2 path and
   changes no arithmetic, so that is host drift between sessions.
+
+## 1.1.0: a prompt without the logits nobody reads (2026-12-30, Ryzen 7 5800H)
+
+The `bench-history.csv` rows, medians of 3 runs in one session. The machine was busy (load about 10
+on 16 threads), so compare within a row and not with older sessions.
+
+| Prompt | Logits at every step | At the last step | |
+|---|---:|---:|---:|
+| GPT-2 small, 128 tokens one by one (`ru_model_fwd_row_s` / `ru_model_fwd_row_kv_s`) | 10.63 s | 5.00 s | 2.13× |
+| llama-class (V=1024 C=256 NL=2), 64 tokens one by one | 70.4 ms | 27.9 ms | 2.52× |
+| GPT-2 small, 128 tokens as one batch (`ru_model_fwd_n_s` / `ru_model_fwd_last_s`) | 9.92 s | 4.78 s | 2.07× |
+
+- **The head was about half of a GPT-2 step.** Its 50,257 dot products are one row per prompt now, not
+  one per token.
+- **The last block stops after its K and V.** With 12 blocks that is a small part of the gain. With 2
+  it is a large one, which is why the small model gains more.
+- **A batch is hardly faster than one by one** on one thread (4.78 and 5.00 s), because rosnet's
+  `linear_fwd` works row by row.
+- **The batch form also saves memory.** Its logits are one row: at GPT-2's vocabulary and T = 1024,
+  0.4 MB instead of 412 MB.

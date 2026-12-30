@@ -17,6 +17,9 @@
 #   - GPT-2 small (V=50257 C=768 T=1024 nh=12 NL=12 F=3072, bias; 124M params, 1 GB f64,
 #     synthetic): a 128-token prefill through the T=1024 layout (ru_model_fwd_n_s, 0.6.0)
 #     and one decode step at pos=1023 (the full-context worst case), each with tokens/s
+#   - a prompt fed to the KV cache token by token (1.1.0), with logits at every step and
+#     without the ones nobody reads: 64 tokens of the llama-class model, 128 of GPT-2 small;
+#     and GPT-2 small's 128-token batch with the last row's logits alone
 # Labels are stable across releases: scripts/bench-history.sh keys bench-history.csv on them.
 include "src/lib.cyr"
 
@@ -255,6 +258,28 @@ fn bench_model(): i64 {
     return 0;
 }
 
+# A prompt of n tokens into kv, one step per token, `runs` times: the last token's logits in
+# row. all = 1 computes logits at every step, as every caller did through 1.0.0.
+fn _bench_prompt(cfg, params, tokens, n, kv, row, ds, all, runs, label): i64 {
+    var b = bench_new(label);
+    bench_batch_start(b);
+    var i = 0;
+    while (i < runs) {
+        var pos = 0;
+        while (pos < n) {
+            var tok = load64(tokens + pos * 8);
+            if (all == 1 || pos == n - 1) { ru_model_fwd_row_s(cfg, params, tok, pos, kv, row, ds); }
+            else { ru_model_fwd_row_kv_s(cfg, params, tok, pos, kv, ds); }
+            pos = pos + 1;
+        }
+        i = i + 1;
+    }
+    bench_batch_stop(b, runs);
+    bench_report(b);
+    _bench_tps(b, n);
+    return 0;
+}
+
 # The bench model's shape as a llama-class block (0.7.x): RMSNorm, RoPE, SwiGLU at
 # F = 704 (about 8C/3, so the MLP holds GELU's parameters), an untied head, GQA (nkv 2), no
 # biases; the forward and one decode step on caller scratch.
@@ -291,6 +316,8 @@ fn bench_model_x(): i64 {
     while (i < 50) { ru_model_fwd_row_s(cfg, params, load64(tokens + pos * 8), pos, kv, row, ds); i = i + 1; }
     bench_batch_stop(b2, 50);
     bench_report(b2);
+    _bench_prompt(cfg, params, tokens, T, kv, row, ds, 1, 5, "llama-class prompt n=64, logits at every step");
+    _bench_prompt(cfg, params, tokens, T, kv, row, ds, 0, 5, "llama-class prompt n=64, logits at the last step");
     return 0;
 }
 
@@ -344,6 +371,15 @@ fn bench_gpt2(): i64 {
     bench_batch_stop(b2, 5);
     bench_report(b2);
     _bench_tps(b2, 1);
+    _bench_prompt(cfg, params, tokens, n, kv, row, ds, 1, 1, "GPT-2 small prompt n=128, logits at every step");
+    _bench_prompt(cfg, params, tokens, n, kv, row, ds, 0, 1, "GPT-2 small prompt n=128, logits at the last step");
+    var b3 = bench_new("GPT-2 small prefill n=128, the last row's logits only");
+    bench_batch_start(b3);
+    i = 0;
+    while (i < 2) { ru_model_fwd_last_s(cfg, params, tokens, n, row, sc); i = i + 1; }
+    bench_batch_stop(b3, 2);
+    bench_report(b3);
+    _bench_tps(b3, n);
     return 0;
 }
 

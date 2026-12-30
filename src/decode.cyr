@@ -71,7 +71,8 @@ fn _ru_decode_scratch_c(cfg): i64 {
     return _ru_addc(s, 6);
 }
 
-# f64 count of the caller-owned scratch ru_model_fwd_row_s needs, or RU_ERR_CFG (-1).
+# f64 count of the caller-owned scratch ru_model_fwd_row_s and ru_model_fwd_row_kv_s
+# need, or RU_ERR_CFG (-1).
 fn ru_decode_scratch_count(cfg): i64 {
     if (ru_cfg_check(cfg) != 0) { return RU_ERR_CFG(); }
     return _ru_decode_scratch_c(cfg);
@@ -81,11 +82,12 @@ fn ru_decode_scratch_count(cfg): i64 {
 # append in particular: through 0.5.1 a `pos` at or past T (decoding past the context
 # window — "generate 100 tokens" with T = 64) wrote this token's K and V rows past the
 # end of the caller's KV cache, and read past the learned position table; a `tok`
-# outside [0, V) read past the token embedding.
-fn _ru_decode_args(cfg, params, tok, pos, kv, logits): i64 {
+# outside [0, V) read past the token embedding. `buf` is the entry's other buffer, refused
+# at 0: the logits, or the scratch of the entry that has none.
+fn _ru_decode_args(cfg, params, tok, pos, kv, buf): i64 {
     var rc = ru_cfg_check(cfg);
     if (rc != 0) { return rc; }
-    if (params == 0 || kv == 0 || logits == 0) { return RU_ERR_ARG(); }
+    if (params == 0 || kv == 0 || buf == 0) { return RU_ERR_ARG(); }
     if (tok < 0 || tok >= ru_cfg_v(cfg)) { return RU_ERR_TOKEN(); }
     if (pos < 0 || pos >= ru_cfg_t(cfg)) { return RU_ERR_POS(); }
     return RU_OK();
@@ -105,6 +107,19 @@ fn ru_model_fwd_row_s(cfg, params, tok, pos, kv, logits, scratch): i64 {
     return _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch);
 }
 
+# The decode step for a token whose logits nobody reads (1.1.0): every token of a prompt
+# but the last. Appends this token's K/V, bit-identical to ru_model_fwd_row_s's, and writes
+# nothing else outside `scratch` (ru_decode_scratch_count(cfg) f64), so the next step runs as
+# if ru_model_fwd_row_s had been called. It skips the final norm and the head, and the last
+# block after its K and V, because the cache is all that a later position reads. Returns 0,
+# or (before writing anything) RU_ERR_CFG / RU_ERR_ARG (a 0 params, kv or scratch) /
+# RU_ERR_TOKEN / RU_ERR_POS. There is no allocating twin: this entry is made for a loop.
+fn ru_model_fwd_row_kv_s(cfg, params, tok, pos, kv, scratch): i64 {
+    var rc = _ru_decode_args(cfg, params, tok, pos, kv, scratch);
+    if (rc != 0) { return rc; }
+    return _ru_model_fwd_row_core(cfg, params, tok, pos, kv, 0, scratch);
+}
+
 # One decode step, as ru_model_fwd_row_s, but ALLOCATING its row scratch (one t_alloc
 # of ru_decode_scratch_count(cfg) f64 per call; through 0.5.1, seventeen), which the
 # bump allocator never frees — a generation loop grows the heap every token. The one-shot
@@ -116,37 +131,48 @@ fn ru_model_fwd_row(cfg, params, tok, pos, kv, logits): i64 {
     return _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, t_alloc(_ru_decode_scratch_c(cfg)));
 }
 
+# Append position pos's K and V rows, for any block kind: project x_row (the block's normed
+# input), then normalize the K row in place under QK-norm and rotate it by pos under RoPE.
+# All that a block leaves behind for later positions.
+fn _ru_kv_append(cfg, pblk, x_row, Kc, Vc, pos): i64 {
+    var C = ru_cfg_c(cfg);
+    var nkv = ru_cfg_nkv(cfg);
+    var Ckv = ru_cfg_ckv(cfg);
+    var krow = Kc + pos * Ckv * 8;
+    linear_fwd(x_row, pblk + ru_o_wk(cfg) * 8, ru_p_bk(cfg, pblk), krow, 1, C, Ckv);
+    linear_fwd(x_row, pblk + ru_o_wv(cfg) * 8, ru_p_bv(cfg, pblk), Vc + pos * Ckv * 8, 1, C, Ckv);
+    if (ru_cfg_qk_norm(cfg) == 1) {
+        ru_rms_fwd(krow, ru_p_kgain(cfg, pblk), krow, 0, nkv, C / ru_cfg_nh(cfg), _ru_norm_eps(cfg));
+    }
+    if (ru_cfg_pos_kind(cfg) == 1) { ru_rope_fwd(krow, 1, pos, Ckv, nkv, _ru_rope_base_f(cfg)); }
+    return 0;
+}
+
 # The modern attention for one row at position pos (attn11 1.18.1's attn_fwd_row_m, with
-# the batch path's per-row arithmetic): project x_row, append K and V at pos, normalize
-# the query row and the appended K row in place under QK-norm, rotate both by pos under
-# RoPE, the single-row core, the gate (grow: C scratch), then Wo. Bit-identical to row pos
-# of _ru_attn_m: each piece is row-wise, and RoPE computes position pos's rotation from
-# pos directly.
+# the batch path's per-row arithmetic): project x_row, append K and V at pos
+# (_ru_kv_append), normalize the query row in place under QK-norm and rotate it by pos
+# under RoPE, the single-row core, the gate (grow: C scratch), then Wo. Bit-identical to
+# row pos of _ru_attn_m: each piece is row-wise, and RoPE computes position pos's rotation
+# from pos directly.
 fn _ru_attn_row_m(cfg, pblk, x_row, out_row, Kc, Vc, prow, concat_row, q_row, grow, pos): i64 {
     var C = ru_cfg_c(cfg);
     var nh = ru_cfg_nh(cfg);
     var nkv = ru_cfg_nkv(cfg);
-    var hd = C / nh;
-    var Ckv = nkv * hd;
-    var krow = Kc + pos * Ckv * 8;
     linear_fwd(x_row, pblk + ru_o_wq(cfg) * 8, ru_p_bq(cfg, pblk), q_row, 1, C, C);
-    linear_fwd(x_row, pblk + ru_o_wk(cfg) * 8, ru_p_bk(cfg, pblk), krow, 1, C, Ckv);
-    linear_fwd(x_row, pblk + ru_o_wv(cfg) * 8, ru_p_bv(cfg, pblk), Vc + pos * Ckv * 8, 1, C, Ckv);
     if (ru_cfg_qk_norm(cfg) == 1) {
-        ru_rms_fwd(q_row, ru_p_qgain(cfg, pblk), q_row, 0, nh, hd, _ru_norm_eps(cfg));
-        ru_rms_fwd(krow, ru_p_kgain(cfg, pblk), krow, 0, nkv, hd, _ru_norm_eps(cfg));
+        ru_rms_fwd(q_row, ru_p_qgain(cfg, pblk), q_row, 0, nh, C / nh, _ru_norm_eps(cfg));
     }
-    if (ru_cfg_pos_kind(cfg) == 1) {
-        ru_rope_fwd(q_row, 1, pos, C, nh, _ru_rope_base_f(cfg));
-        ru_rope_fwd(krow, 1, pos, Ckv, nkv, _ru_rope_base_f(cfg));
-    }
+    if (ru_cfg_pos_kind(cfg) == 1) { ru_rope_fwd(q_row, 1, pos, C, nh, _ru_rope_base_f(cfg)); }
+    _ru_kv_append(cfg, pblk, x_row, Kc, Vc, pos);
     ru_attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv);
     if (ru_cfg_attn_gate(cfg) == 1) { ru_attn_gate_fwd(x_row, ru_p_gate(cfg, pblk), grow, concat_row, 0, 1, C); }
     linear_fwd(concat_row, pblk + ru_o_wo(cfg) * 8, ru_p_bo(cfg, pblk), out_row, 1, C, C);
     return 0;
 }
 
-# The decode step over validated arguments and a scratch block (layout above).
+# The decode step over validated arguments and a scratch block (layout above). logits == 0
+# (ru_model_fwd_row_kv_s only; the other entries refuse it) stops as soon as the last
+# block's K and V are in the cache.
 fn _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch): i64 {
     var V = ru_cfg_v(cfg);
     var C = ru_cfg_c(cfg);
@@ -177,6 +203,9 @@ fn _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch): i64 {
         var pblk = params + ru_blk_base(cfg, L) * 8;
         # x' = rx + Attn(Norm1(rx))
         _ru_norm(cfg, rx, pblk + ru_o_ln1g(cfg) * 8, pblk + ru_o_ln1b(cfg) * 8, ra, rm, rr, 1, C);
+        if (logits == 0 && L == NL - 1) {
+            return _ru_kv_append(cfg, pblk, ra, _ru_kv_k(kv, cfg, L), _ru_kv_v(kv, cfg, L), pos);
+        }
         if (_ru_attn_modern(cfg) == 1) {
             _ru_attn_row_m(cfg, pblk, ra, rattn, _ru_kv_k(kv, cfg, L), _ru_kv_v(kv, cfg, L), rprow, rconcat,
               rq, rb, pos);
@@ -193,6 +222,7 @@ fn _ru_model_fwd_row_core(cfg, params, tok, pos, kv, logits, scratch): i64 {
         _ru_add_rows(rx, rx, rmlp, C);
         L = L + 1;
     }
+    if (logits == 0) { return 0; }      # NL = 0: no block, so no cache to fill
     _ru_norm(cfg, rx, ru_p_lnfg(params, cfg), ru_p_lnfb(params, cfg), af, meanf, rstdf, 1, C);
     ru_head_fwd_row(af, ru_p_head(params, cfg), logits, C, V);
     return 0;

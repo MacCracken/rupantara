@@ -28,7 +28,8 @@ the leaf kernels do not.**
   GQA groups, a 0/1 bias flag, and every derived buffer size within 2^56
   elements using overflow-checked arithmetic.
 - The model entries (`ru_model_fwd`, `ru_model_fwd_s`, `ru_model_fwd_n`,
-  `ru_model_fwd_n_s`, `ru_model_fwd_row`, `ru_model_fwd_row_s`), `ru_attn_fwd`,
+  `ru_model_fwd_n_s`, `ru_model_fwd_row`, `ru_model_fwd_row_s`, and since 1.1.0
+  `ru_model_fwd_last_s` and `ru_model_fwd_row_kv_s`), `ru_attn_fwd`,
   `ru_argmax` and the sizing functions run their checks first. On failure they
   return a negative code (`RU_ERR_*`) and leave every output untouched, the KV
   cache included.

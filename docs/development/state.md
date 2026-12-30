@@ -1,9 +1,13 @@
 # rupantara — Current State
 
-> **Last refresh**: 2026-12-21 (1.0.0) | **Cadence**: every release.
+> **Last refresh**: 2026-12-30 (1.1.0) | **Cadence**: every release.
 > `CLAUDE.md` is preferences/process; this file is volatile state.
 
 ## Version
+
+**1.1.0 (2026-12-30):** a prompt without the logits nobody reads. `ru_model_fwd_row_kv_s` feeds a
+prompt token and `ru_model_fwd_last_s` scores a window for its last row. A 128-token prompt at
+GPT-2-small's sizes takes 5.00 s instead of 10.63 s. Additive, no bit moved, on rosnet 1.5.0.
 
 **1.0.0 (2026-12-21):** the surface is frozen (`STABILITY.md`, `docs/api.md`). The
 [re-audit](../audit/2026-12-21-audit.md) of what 0.6 and 0.7 added fixes one read past a
@@ -91,7 +95,7 @@ hardening, optimization and repair sweep
 
 The surface is documented in [`docs/api.md`](../api.md).
 
-**Suite: 349 assertions in 12 files, green on x86_64 and on aarch64 (qemu).**
+**Suite: 443 assertions in 13 files, green on x86_64 and on aarch64 (qemu).**
 
 | Suite | Assertions |
 |---|---:|
@@ -101,20 +105,23 @@ The surface is documented in [`docs/api.md`](../api.md).
 | `forward` | 30 |
 | `decode` | 5 |
 | `gpu` | 11 |
-| `guard` | 104 |
+| `guard` | 126 |
+| `prompt` | 72 |
 | `layout` | 37 |
 | `modern` | 30 |
 | `arch` | 75 |
 | `reference` | 29 |
 | `golden` | 3 (14,514 raw bit patterns per target, 27 cases) |
 
-Fuzz runs 20,000 rounds × 11 properties with 0 failures, and there are 22
+Fuzz runs 20,000 rounds × 12 properties with 0 failures, and there are 27
 benchmarks. fmt, lint, vet and doc are clean.
 
 - Execution coverage was 22/22 public functions at 0.5.2.
 - The two new entries are exercised by `forward`, `guard`, `golden`'s callers
   and fuzz property P6.
 - 11 mutants of the new code were all killed.
+- 1.1.0: 22 faults planted in the two new entries and the K/V append were all caught by `prompt` and
+  `guard`.
 
 **Parity with attn11 is proven, and unchanged since 2026-07-02.**
 
@@ -151,10 +158,10 @@ benchmarks. fmt, lint, vet and doc are clean.
 Cyrius pin **6.7.24** (`cyrius.cyml`). Dependencies:
 
 - `math` (`f64_exp`, `F64_PI`) and `ganita` (`f64_tanh`), both stdlib;
-- **`rosnet` 1.4.1** (`linear_fwd` and the tensor helpers) via
-  `[deps.rosnet]`, git + tag. rosnet pulls in `tyche` 1.2.2 transitively, and
+- **`rosnet` 1.5.0** (`linear_fwd` and the tensor helpers) via
+  `[deps.rosnet]`, git + tag. rosnet pulls in `tyche` transitively, and
   the stdlib `simd` leaf through its own sidecar.
-- On an AVX2 CPU, `linear_fwd` takes rosnet 1.4.1's 256-bit path (`vmulpd` +
+- On an AVX2 CPU, `linear_fwd` takes rosnet's 256-bit path (`vmulpd` +
   `vaddpd`, unfused). rupantara's golden dump is byte-identical on it.
 
 **Bits across pins:**
@@ -177,7 +184,8 @@ Cyrius pin **6.7.24** (`cyrius.cyml`). Dependencies:
 
 - `programs/smoke.cyr` → `build/rupantara_smoke` (link-check; 25,112 B with DCE: rosnet 1.4.1's `simd` leaf and AVX2 path).
 - `dist/rupantara.cyr`: the distlib bundle for consumers (`[deps.rupantara]`).
-  The sidecar is `math` and `ganita`. It compiles under cyrius 6.6.2.
+  The sidecar is `ganita`; `math` and `simd` come with rosnet 1.5.0's. That rosnet needs cyrius
+  6.7.21 or later.
 - `tests/rupantara.fcyr` (fuzz) and `tests/rupantara.bcyr` (bench).
   `scripts/bench-history.sh` records into `bench-history.csv`.
 - `tests/golden.cyr` (the gate's generator) and `tests/golden/*.txt` (the
@@ -213,10 +221,12 @@ Done since 0.7.1: **both consumers are on it.** attn11 1.18.2 runs its modern bl
 with eight modern configurations in `test_rupantara_parity`. anukūlana 1.7.0 calls only the public
 names, and its 1.8.0 imports the llama architecture through the extended descriptor.
 
-Open: the consumers' moves to 1.0.0, each at its maintainer's go. Neither needs a code change. The
-descriptor fix protects anukūlana's converted-model and NF4 loaders once anukūlana takes 1.0.0.
+Both consumers moved to 1.0.0: attn11 1.19.1 and anukūlana 1.10.2.
+
+Open: anukūlana's move to 1.1.0, which feeds its prompts through `ru_model_fwd_row_kv_s`. attn11
+calls neither new entry and can stay on 1.0.0.
 
 ## Next
 
-[`roadmap.md`](roadmap.md)'s 0.6 → 1.0 plan is complete. What comes next is its post-1.0 backlog:
-additive, and each item lands when a consumer needs it. Repairs ship as patch releases.
+[`roadmap.md`](roadmap.md) holds the open work: a head dimension of its own first, then the threaded
+head. Everything is additive, and backlog items land when a consumer needs them. Repairs ship as patch releases.

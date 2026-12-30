@@ -29,8 +29,8 @@ ids and the decode positions.
   overflow-checked arithmetic and capped at 2^56 elements, so a hostile config
   cannot wrap a size into a small allocation. A rejected call returns a
   negative code and writes nothing. The validated entries are `ru_model_fwd`,
-  `ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_row`,
-  `ru_model_fwd_row_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
+  `ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_last_s`,
+  `ru_model_fwd_row`, `ru_model_fwd_row_s`, `ru_model_fwd_row_kv_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
 - **The extended descriptor (0.7.x).** rupantara reads only the 64 bytes of a plain
   descriptor. It reads 192 bytes (`ru_cfg_slots()` i64) only when slot 7 carries the
   extended marker, which only `ru_cfg_init_ext` writes. The marker is a large magic

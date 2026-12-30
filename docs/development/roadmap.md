@@ -10,7 +10,7 @@
 > [`CHANGELOG.md`](../../CHANGELOG.md), where things stand now in
 > [`state.md`](state.md), and why in [`docs/adr/`](../adr/).
 
-Two consumers run on 1.0.0 (2026-12-22). attn11 runs its leaf ops through rupantara and
+Two consumers run on 1.x. attn11 runs its leaf ops through rupantara and
 holds rupantara's forward to its own, bit for bit. anukūlana runs GPT-2, SmolLM2 and
 TinyLlama on it.
 
@@ -52,55 +52,7 @@ TinyLlama on it.
 
 ## Start here
 
-### 1. Compute logits only for the last prompt token
-
-**Wrong today.** Feeding a prompt through the KV cache pays for an output nobody reads.
-`ru_model_fwd_row_s` ends every step with `ru_head_fwd_row` over the whole vocabulary, but
-a prompt needs only its last token's logits. `ru_model_fwd_n_s` likewise writes logits for
-all `n` rows. Measured on 2026-12-22, on a busy machine, at GPT-2-small's sizes:
-
-- one decode step takes 133 ms, and the head is 71 ms of it (54 %);
-- in a 32-token `ru_model_fwd_n_s` the head is 2.31 of 4.14 s (56 %).
-
-**Approach.** New entries beside the old ones. A 0 `logits` pointer is documented to return
-`RU_ERR_ARG`, so it can't be given a new meaning. In this order:
-
-- **A decode step without logits.** It appends the token's K/V and stops. In
-  `_ru_model_fwd_row_core` the final norm and the head are the last two steps, and nothing
-  else reads them, so leaving them out can't change the cache. This is what a caller that
-  feeds a prompt token by token needs, such as anukūlana's `anuk_greedy`.
-- **A batch forward that writes the last row's logits only,** for a caller that scores a
-  whole window.
-- **Later: a prompt pass that fills the KV cache in one batch.** It is the case where a
-  threaded `linear_fwd` pays (see "After that").
-
-This is standard practice. Transformers has `logits_to_keep` because "only last token
-logits are needed for generation"
-([docs](https://huggingface.co/docs/transformers/model_doc/olmo2)).
-
-**First step.** Split `_ru_model_fwd_row_core` before the final norm, and add the entry with
-the checks `_ru_decode_args` makes, less the logits one. The scratch size stays
-`ru_decode_scratch_count`. Document the entry in `docs/api.md`. Like every model entry it
-returns `RU_ERR_*` and writes nothing on a rejection (ADR 0003). `make bench` has no row that
-feeds a prompt token by token, so add one to `tests/rupantara.bcyr`, old way and new.
-
-**Tried** (scratch copy, 2026-12-22, quiet machine). The step that stops before the final
-norm, used for every prompt token but the last, takes 128 tokens at GPT-2-small's sizes from
-8.35 to 4.41 s. On 40 tokens of a small config with RMSNorm, RoPE, SwiGLU, an untied head,
-QK-norm and shared K/V heads it goes from 32.8 to 23.3 ms. In both, 0 words of the KV cache and
-0 of the last logits differ. The batch form was not tried.
-
-**Done when**, for GPT-2-shaped and llama-shaped configs:
-
-- after a prompt fed the new way, the KV cache and the next step's logits equal today's, bit
-  for bit;
-- a 128-token prompt at GPT-2-small's sizes takes about half the time, in the same `make bench`
-  session;
-- `tests/tcyr/golden.tcyr` is unchanged on both targets.
-
-**Consumer:** anukūlana, whose roadmap has the matching item.
-
-### 2. A head dimension of its own in the config descriptor
+### 1. A head dimension of its own in the config descriptor
 
 **Wrong today.** Every head is `C / nh` wide. Many current small models set it apart. For
 MiniCPM5-1B it is 128 with width 1536 and 16 heads (`C / nh` is 96). For Qwen3-0.6B and
@@ -173,8 +125,9 @@ rosnet's part alone is not enough: with the head on one thread, even a free `lin
 make a GPT-2 forward only about 1.7 times faster.
 
 **Approach.** In `ru_head_fwd_row` each logit is its own dot product, so any split of the
-vocabulary keeps the bits. This needs nothing from rosnet. Do it after item 1 above, when one
-row per step is left. That row is still about half of a decode step over the first hundred
+vocabulary keeps the bits. This needs nothing from rosnet. Since 1.1.0 a prompt computes one
+row of logits, so what is left is one row per generated token. That row is still about half of
+a decode step over the first hundred
 positions, and 33 of 90 ms at position 1,023 (2026-12-22, quiet machine).
 
 **Tried.** A prototype ran the existing `ru_head_fwd_row` on equal slices of the vocabulary,
@@ -192,7 +145,7 @@ No logit differed in any bit at any count. On a quiet machine four threads give 
 
 - a new entry with a thread count; the serial entry stays the default;
 - the stdlib `thread` leaf in the bundle's sidecar would reach every consumer (the sidecar is
-  `math` and `ganita` today), so put it in a separate distlib profile or an opt-in module;
+  `ganita` today), so put it in a separate distlib profile or an opt-in module;
 - where `THREADS_CONCURRENT` is 0, as on AGNOS today, run the serial path.
 
 **First step.** The threaded single-row head as an opt-in module, with a test that compares it
@@ -209,6 +162,15 @@ predict 1.4 there, and 1.6 over the first hundred positions.
 Nothing here is scheduled. Each item lands when a consumer needs it, additively on the 1.0
 surface. Each gets its own ADR if it touches the bit contract. Items without a named consumer
 have none today.
+
+### A prompt pass that fills the KV cache in one batch
+
+`ru_model_fwd_row_kv_s` (1.1.0) takes a prompt one token at a time. A batch entry would run its
+rows together and write each block's K and V straight into the cache: the lean attention arena
+and the cache both hold `Ckv` values per row. rosnet's `linear_fwd` works row by row today, so
+on one thread a batch gains little: at GPT-2-small's sizes, 128 tokens take 4.78 s as a batch
+and 5.00 s one by one (2026-12-30, busy machine). Waits for a `linear_fwd` that gains from many
+rows: the packed kernel or the threads in rosnet's roadmap.
 
 ### Architecture breadth
 
@@ -277,7 +239,7 @@ have none today.
 - **Cache blocking the matrix products.** 0 to 8 % faster in a prototype (2026-12-22, busy
   machine), same bits. Not enough for the code it adds.
 - **Blocking the head over the vocabulary.** About 6 % faster in two runs and slower in the
-  third. Skipping it (item 1) and splitting it across threads gain far more.
+  third. Skipping it (done in 1.1.0) and splitting it across threads gain far more.
 - **Hybrid blocks** (Qwen3.5, Gemma 4, LFM2, Falcon-H1). They mix in recurrent, convolution or
   sliding-window layers. Each is a new forward, not a new descriptor value.
 - **f32 parameters in rupantara alone.** Every product runs through rosnet's `linear_fwd`, which
@@ -308,14 +270,3 @@ have none today.
 - **Ecosystem:** the AGNOS planning docs `type3-weight-import.md` (gap #1, where
   rupantara is the transformer-forward prerequisite) and
   `software-port-path.md`.
-
-## Small corrections to make
-
-- `docs/development/state.md`: "Open: the consumers' moves to 1.0.0" is done (attn11 1.19.1,
-  anukūlana 1.10.2). "Next" describes this file as the 0.6 → 1.0 plan.
-- `CLAUDE.md`, last paragraph: it says this file holds "the 0.6 → 1.0 plan and the post-1.0
-  backlog". It holds open work only.
-- `docs/development/issues/2026-12-12-attn11-modern-block-forward-leaves.md`, header: "Open,
-  cross-repo: anukūlana's llama import" shipped in anukūlana 1.8.0.
-- `src/gpu.cyr`, header comment: "(docs/development/roadmap.md, Backlog)" is now this file's
-  "Waiting (the backlog)", under GPU.

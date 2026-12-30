@@ -1,4 +1,4 @@
-# rupantara API (1.0.0)
+# rupantara API (1.1.0)
 
 The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 `dist/rupantara.cyr` through `[deps.rupantara]` and must also declare
@@ -34,8 +34,8 @@ The transformer **forward**: f64, CPU, pure Cyrius. Consumers import
 
 **Validated entries** check their arguments and return a code with every
 output untouched (the KV cache included) on failure. They are `ru_model_fwd`,
-`ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_row`,
-`ru_model_fwd_row_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
+`ru_model_fwd_s`, `ru_model_fwd_n`, `ru_model_fwd_n_s`, `ru_model_fwd_last_s`,
+`ru_model_fwd_row`, `ru_model_fwd_row_s`, `ru_model_fwd_row_kv_s`, `ru_attn_fwd`, `ru_argmax`, and the sizing functions.
 When a call has more than one fault, which code comes back is not promised.
 
 **Leaf kernels** take dims and buffers on trust, as rosnet's kernels do. They
@@ -134,13 +134,14 @@ Each function returns an element count, or `RU_ERR_CFG` (-1) for a config
 | Function | Buffer |
 |---|---|
 | `ru_params_count(cfg)` | the packed parameters |
-| `ru_model_scratch_count(cfg)` | scratch for `ru_model_fwd_s`, and for `ru_model_fwd_n_s` at any `n <= T` |
+| `ru_model_scratch_count(cfg)` | scratch for `ru_model_fwd_s`, and for `ru_model_fwd_n_s` and `ru_model_fwd_last_s` at any `n <= T` |
 | `ru_decode_kv_count(cfg)` | the KV cache: `2 * NL * T * Ckv`, with `Ckv = nkv * hd` |
-| `ru_decode_scratch_count(cfg)` | scratch for `ru_model_fwd_row_s` |
+| `ru_decode_scratch_count(cfg)` | scratch for `ru_model_fwd_row_s` and `ru_model_fwd_row_kv_s` |
 | `ru_attn_arena_size(T, C, nh, nkv)` | the arena for `ru_attn_fwd` |
 
 The caller also owns the outputs: `logits` and `probs` hold `(T, V)` for the
-batch forward, `(n, V)` for a run of `n` tokens, and `(V)` for one decode step.
+batch forward, `(n, V)` for a run of `n` tokens, and `(V)` for one decode step and
+for `ru_model_fwd_last_s`.
 
 **The model scratch holds no attention probabilities** (0.6.0). The model
 forward runs each (head, query row) pair through one reused T-element
@@ -159,8 +160,10 @@ attn11's backward reads it.
 | `ru_model_fwd_s(cfg, params, tokens, logits, probs, scratch)` | The same on caller scratch, with no allocation. Bit-identical. |
 | `ru_model_fwd_n(cfg, params, tokens, n, logits, probs)` | The first `n` positions only, `1 <= n <= T`: `tokens(n)` → `logits(n,V)`, and `probs(n,V)` unless `probs` is 0. Rows bit-identical to `ru_model_fwd`'s. **Allocates** scratch for `n` rows. (0.6.0) |
 | `ru_model_fwd_n_s(cfg, params, tokens, n, logits, probs, scratch)` | The same on caller scratch (`ru_model_scratch_count`, enough for any `n`). Bit-identical. (0.6.0) |
+| `ru_model_fwd_last_s(cfg, params, tokens, n, logits, scratch)` | `tokens(n)` → `logits(V)`: row `n-1` of `ru_model_fwd_n_s`, bit-identical, without computing the rows before it. The same scratch and codes. For its probabilities, pass the row to `ru_softmax_fwd` with `M = 1`. (1.1.0) |
 | `ru_model_fwd_row(cfg, params, tok, pos, kv, logits)` | One decode step: `tok` at position `pos` reads the KV cache for `0..pos-1`, appends its own K/V, and writes `logits(V)`. **Allocates**. |
 | `ru_model_fwd_row_s(cfg, params, tok, pos, kv, logits, scratch)` | The same on caller scratch. Bit-identical. |
+| `ru_model_fwd_row_kv_s(cfg, params, tok, pos, kv, scratch)` | The decode step without logits: appends the token's K/V, bit-identical to `ru_model_fwd_row_s`'s, and writes nothing else outside `scratch`. For every prompt token but the last. (1.1.0) |
 | `ru_argmax(logits, V)` | Greedy next token. A tie goes to the lowest index. A NaN past index 0 never wins, and a NaN at index 0 stays the answer. Returns `RU_ERR_ARG` for `V < 1` or a 0 pointer. |
 
 **Use the `_s` entries in loops.** The allocating entries are the one-shot
@@ -185,6 +188,26 @@ nothing.
 **Decode.** Feed positions `0, 1, …, T-1` in order. Row `pos` of
 `ru_model_fwd` and the cached step at `pos` are bit-identical. A position at or
 past `T` returns `RU_ERR_POS`. Through 0.5.1 it wrote past the KV cache.
+
+**Feeding a prompt.** Only the last prompt token's logits are read, so feed the
+others with `ru_model_fwd_row_kv_s` (1.1.0):
+
+```
+var pos = 0;
+while (rc == RU_OK() && pos < n - 1) {
+    rc = ru_model_fwd_row_kv_s(cfg, params, load64(ids + pos * 8), pos, kv, scratch);
+    pos = pos + 1;
+}
+if (rc == RU_OK()) { rc = ru_model_fwd_row_s(cfg, params, load64(ids + pos * 8), pos, kv, logits, scratch); }
+```
+
+The cache and every later logit are the ones `ru_model_fwd_row_s` alone would give,
+bit for bit. The step skips the final norm, the head and everything in the last
+block after its K and V. A 128-token prompt at GPT-2-small's sizes takes half the
+time ([`benchmarks.md`](benchmarks.md)). To score a whole window instead, with no
+cache to keep, call `ru_model_fwd_last_s`: it needs one row of logits, not `n`.
+
+Neither has an allocating twin, because both are made for loops.
 
 **Prompts shorter than T.** Call `ru_model_fwd_n(_s)` with the prompt length
 `n`. It runs positions `0..n-1` only, writes `n` rows, and reads and checks only
@@ -280,7 +303,7 @@ contents afterwards.
 | `ru_softmax_fwd(logits, probs, M, V)` | Row softmax, max-subtracted, `logits(M,V)` to `probs(M,V)`. `probs` may alias `logits`. About 21 ns per logit on a Zen 3, two thirds of it the `f64_exp` builtin (`docs/benchmarks.md`). |
 | `ru_block_fwd(cfg, pblk, xin, xout, a, attn_out, b, mlp_out, fc, gg, m1, r1, m2, r2, arena)` | One pre-norm block over `T` rows, any block an extended descriptor selects. `pblk` is the block's byte address, `params + ru_blk_base(cfg, L) * 8`. `xout` may be `xin`. Scratch: `a`, `attn_out`, `b` and `mlp_out` `(T,C)` each, `fc` and `gg` `(T,F)` each, `m1`, `r1`, `m2` and `r2` `(T)` each. `arena` holds `ru_attn_arena_size(T, C, nh, nkv)`, and afterwards the block's probabilities `Pc(nh,T,T)` at element `T*C + 2*T*Ckv`. On the GPT-2 block it returns `ru_attn_fwd`'s code when that refuses, with `xout` untouched. |
 | `linear_fwd_gpu(x, W, b, y, M, K, N)` | `linear_fwd` on the AGNOS GPU (#83), in 8×8×8 tiles when K ≤ 8 and b = 0, otherwise on the CPU. Bit-identical on x86_64. On aarch64, a ragged last tile's final `N % 4` columns can differ by the fused-FMLA rounding. Returns the number of tiles the GPU ran, 0 when the CPU did the work. **Not reentrant.** **Experimental:** outside the 1.x promise ([ADR 0008](adr/0008-gpu-path-outside-frozen-surface.md)). |
-| `rupantara_version()` | `major*10000 + minor*100 + patch` (1.0.0 → 10000) |
+| `rupantara_version()` | `major*10000 + minor*100 + patch` (1.1.0 → 10100) |
 
 ## The modern-block leaves (0.6.2)
 

@@ -59,3 +59,30 @@ date,version,benchmark,time_ns
 2026-11-10T00:27:56Z,0.6.0,"ru_model_fwd_row_s pos=63 (same model, caller scratch)",1289000
 2026-11-10T00:27:56Z,0.6.0,"GPT-2 small prefill n=128 (T=1024 layout, logits only)",9278000000
 2026-11-10T00:27:56Z,0.6.0,"GPT-2 small decode step pos=1023 (caller scratch)",99098000
+2026-12-30T23:32:53Z,1.1.0,"ru_attn_core_fwd T=128 C=768 nh=12",13852000
+2026-12-30T23:32:53Z,1.1.0,"ru_attn_core_fwd T=128 C=768 nh=12 nkv=4",14151000
+2026-12-30T23:32:53Z,1.1.0,"ru_attn_core_fwd_row pos=511 C=768 nh=12",882785
+2026-12-30T23:32:53Z,1.1.0,"ru_head_fwd_row C=768 V=12564 (1/4 LM head row)",10013000
+2026-12-30T23:32:53Z,1.1.0,"ru_ln_fwd 64x768",503326
+2026-12-30T23:32:53Z,1.1.0,"ru_gelu_fwd n=64x3072",13086000
+2026-12-30T23:32:53Z,1.1.0,"ru_gelu_fwd_t n=64x3072 (also writes tanh, 0.6.1)",13230000
+2026-12-30T23:32:53Z,1.1.0,"ru_softmax_fwd 1x50257",1011000
+2026-12-30T23:32:53Z,1.1.0,"ru_softmax_fwd 8x50257 (a head-adapter step's rows)",7971000
+2026-12-30T23:32:53Z,1.1.0,"ru_embed_fwd 64x768",24317
+2026-12-30T23:32:53Z,1.1.0,"ru_rms_fwd 64x768",281590
+2026-12-30T23:32:53Z,1.1.0,"ru_rope_fwd 64x768 nh=12 pos0=960",282654
+2026-12-30T23:32:53Z,1.1.0,"ru_swiglu_fwd 16x768 F=2048",33797000
+2026-12-30T23:32:53Z,1.1.0,"ru_attn_gate_fwd 16x768",4095000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd V=1024 C=256 T=64 nh=4 NL=2 F=1024",68908000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd_row pos=63 (same model, one decode step)",1200000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd_s (same model, caller scratch)",66775000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd_row_s pos=63 (same model, caller scratch)",1232000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd_s llama-class (same dims, nkv=2, F=704)",59817000
+2026-12-30T23:32:53Z,1.1.0,"ru_model_fwd_row_s llama-class pos=63",1092000
+2026-12-30T23:32:53Z,1.1.0,"llama-class prompt n=64, logits at every step",70421000
+2026-12-30T23:32:53Z,1.1.0,"llama-class prompt n=64, logits at the last step",27893000
+2026-12-30T23:32:53Z,1.1.0,"GPT-2 small prefill n=128 (T=1024 layout, logits only)",9920000000
+2026-12-30T23:32:53Z,1.1.0,"GPT-2 small decode step pos=1023 (caller scratch)",113405000
+2026-12-30T23:32:53Z,1.1.0,"GPT-2 small prompt n=128, logits at every step",10635000000
+2026-12-30T23:32:53Z,1.1.0,"GPT-2 small prompt n=128, logits at the last step",5000000000
+2026-12-30T23:32:53Z,1.1.0,"GPT-2 small prefill n=128, the last row's logits only",4783000000

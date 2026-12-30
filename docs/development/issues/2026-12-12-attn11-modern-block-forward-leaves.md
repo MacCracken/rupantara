@@ -7,7 +7,7 @@
   - The forward is bit-identical to attn11 1.18.1's `model_forward`.
 - **attn11's re-fold and parity test: done** (2026-12-15, attn11 1.18.2, its bite 2a.8). See
   *attn11's side* at the end.
-- **Open, cross-repo:** anukūlana's llama import.
+- **anukūlana's llama import: done** (anukūlana 1.8.0).
 
 See *Resolution* and *Resolution, continued* at the end.
 **Placement:** the descriptor fields belong to **0.7.x** ("An extensible config"). The leaves can land

@@ -248,6 +248,46 @@ fn test_decode_rejects(): i64 {
     return 0;
 }
 
+# The two entries that leave logits out (1.1.0): each rejection's code, and nothing written,
+# the scratch included.
+fn test_prompt_rejects(): i64 {
+    _model(9, 8, 4, 4, 1, 2, 32, 0, 5);
+    var V = 9; var T = 4;
+    var bad = _cfg(9, 8, 4, 4, 3, 2, 32, 0);
+    var nkv = ru_decode_kv_count(g_cfg);
+    var nsc = ru_model_scratch_count(g_cfg);            # the larger of the two scratch counts
+    var kv = t_alloc(nkv + 64); fill_sentinel(kv, nkv + 64);
+    var sc = t_alloc(nsc); fill_sentinel(sc, nsc);
+    var row = t_alloc(V); fill_sentinel(row, V);
+    assert_eq(ru_model_fwd_row_kv_s(0, g_par, 1, 0, kv, sc), RU_ERR_CFG(), "kv step: null cfg rejected");
+    assert_eq(ru_model_fwd_row_kv_s(bad, g_par, 1, 0, kv, sc), RU_ERR_CFG(), "kv step: bad cfg rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, 0, 1, 0, kv, sc), RU_ERR_ARG(), "kv step: null params rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, 1, 0, 0, sc), RU_ERR_ARG(), "kv step: null kv rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, 1, 0, kv, 0), RU_ERR_ARG(), "kv step: null scratch rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, V, 0, kv, sc), RU_ERR_TOKEN(), "kv step: tok == V rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, -1, 0, kv, sc), RU_ERR_TOKEN(), "kv step: tok -1 rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, 1, T, kv, sc), RU_ERR_POS(), "kv step: pos == T rejected");
+    assert_eq(ru_model_fwd_row_kv_s(g_cfg, g_par, 1, -1, kv, sc), RU_ERR_POS(), "kv step: pos -1 rejected");
+    # the old step still refuses 0 logits: it means "none" to the internal body alone
+    assert_eq(ru_model_fwd_row_s(g_cfg, g_par, 1, 0, kv, 0, sc), RU_ERR_ARG(), "decode_s: null logits rejected");
+    assert_eq(ru_model_fwd_row(g_cfg, g_par, 1, 0, kv, 0), RU_ERR_ARG(), "decode: null logits rejected");
+    assert_eq(ru_model_fwd_last_s(0, g_par, g_tok, 2, row, sc), RU_ERR_CFG(), "last row: null cfg rejected");
+    assert_eq(ru_model_fwd_last_s(bad, g_par, g_tok, 2, row, sc), RU_ERR_CFG(), "last row: bad cfg rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, 0, g_tok, 2, row, sc), RU_ERR_ARG(), "last row: null params rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, 0, 2, row, sc), RU_ERR_ARG(), "last row: null tokens rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, 2, 0, sc), RU_ERR_ARG(), "last row: null logits rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, 2, row, 0), RU_ERR_ARG(), "last row: null scratch rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, 0, row, sc), RU_ERR_ARG(), "last row: n = 0 rejected");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, T + 1, row, sc), RU_ERR_POS(), "last row: n = T + 1 rejected");
+    store64(g_tok + 2 * 8, V);                          # an id past the vocab at position 2
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, 3, row, sc), RU_ERR_TOKEN(), "last row: an id inside n checked");
+    assert_eq(sentinel_intact(kv, nkv + 64) + sentinel_intact(sc, nsc) + sentinel_intact(row, V), 3,
+      "rejected calls wrote nothing: KV cache, scratch, logits");
+    assert_eq(ru_model_fwd_last_s(g_cfg, g_par, g_tok, 2, row, sc), RU_OK(), "last row: an id past n is not read");
+    store64(g_tok + 2 * 8, 2);
+    return 0;
+}
+
 # A full decode on one DIRTY scratch block == the allocating step == the batch rows.
 fn test_decode_scratch_bits(): i64 {
     _model(11, 12, 6, 6, 2, 3, 40, 1, 4);
@@ -366,6 +406,7 @@ fn main(): i64 {
     test_model_n_scratch_prefix();
     test_model_scratch_bits();
     test_decode_rejects();
+    test_prompt_rejects();
     test_decode_scratch_bits();
     test_attn_fwd_rejects();
     test_block_fwd_refusal();

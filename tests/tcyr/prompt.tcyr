@@ -1,0 +1,256 @@
+# tests/tcyr/prompt.tcyr — a prompt without the logits nobody reads (1.1.0).
+#
+# For every block kind, and every split of a window into a prompt and what follows it:
+#   - ru_model_fwd_row_kv_s for each prompt token but the last leaves the KV cache that
+#     ru_model_fwd_row_s leaves, bit for bit, and writes no other row of it;
+#   - the last prompt token's logits, and those of every later step, are the ones of a
+#     decode that computed all of them, and the batch forward's rows;
+#   - ru_model_fwd_last_s == row n-1 of the batch forward, one row of logits;
+#   - neither entry needs clean scratch, and neither writes past what its count promises.
+# The comparisons above are between rupantara's own paths, which share code. So the new
+# paths are also held to the naive plain-loop forward of tests/reference.cyr, and to
+# attn11 1.18.1's, which share none.
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/common.cyr"
+include "tests/reference.cyr"
+
+# elements watched past the end of every buffer
+fn _GUARD(): i64 { return 64; }
+
+# A plain descriptor (the GPT-2 block) in fresh memory.
+fn _pcfg(V, C, T, nh, nkv, NL, F, bias): i64 {
+    var cfg = t_alloc(8);
+    ru_cfg_init(cfg, V, C, T, nh, nkv, NL, F, bias);
+    return cfg;
+}
+
+# An extended descriptor, with attn11's flag bits mb (1 RMSNorm, 2 QK-norm, 4 the gate,
+# 8 SwiGLU, 16 the untied head) and pk (1 RoPE), at the default eps and base.
+fn _xcfg(V, C, T, nh, nkv, NL, F, bias, mb, pk): i64 {
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, F, bias);
+    ru_cfg_set_norm(cfg, mb & 1, 0);
+    ru_cfg_set_pos(cfg, pk, 0, 0);
+    ru_cfg_set_mlp(cfg, (mb >> 3) & 1);
+    ru_cfg_set_head(cfg, (mb >> 4) & 1);
+    ru_cfg_set_qk_norm(cfg, (mb >> 1) & 1);
+    ru_cfg_set_attn_gate(cfg, (mb >> 2) & 1);
+    return cfg;
+}
+
+# tokens (i * 3 + 1) % V for T positions
+fn _toks(T, V): i64 {
+    var tk = t_alloc(T);
+    var i = 0;
+    while (i < T) { store64(tk + i * 8, (i * 3 + 1) % V); i = i + 1; }
+    return tk;
+}
+
+# How many elements of a cache are wrong after `filled` positions: a filled row that
+# differs from `want`'s, or a later one that lost its sentinel. The cache is walked by the
+# layout docs/api.md gives (K of every block, then V of every block, T rows of Ckv each).
+fn _cache_wrong(cfg, kv, want, filled): i64 {
+    var T = ru_cfg_t(cfg);
+    var w = ru_cfg_nkv(cfg) * (ru_cfg_c(cfg) / ru_cfg_nh(cfg));
+    var wrong = 0;
+    var half = 0;
+    while (half < 2 * ru_cfg_nl(cfg)) {
+        var t = 0;
+        while (t < T) {
+            var off = (half * T + t) * w * 8;
+            if (t < filled) { wrong = wrong + bits_diff(kv + off, want + off, w); }
+            elif (sentinel_intact(kv + off, w) == 0) { wrong = wrong + w; }
+            t = t + 1;
+        }
+        half = half + 1;
+    }
+    return wrong;
+}
+
+# Every prompt length n of the window: feed 0..n-2 without logits, n-1 with, then decode on
+# to T. Compared with a decode that computes logits at every step, and with the batch.
+fn _split_case(cfg, seed, name): i64 {
+    test_group(name);
+    var V = ru_cfg_v(cfg);
+    var T = ru_cfg_t(cfg);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, seed);
+    var tk = _toks(T, V);
+    var batch = t_alloc(T * V);
+    ru_model_fwd(cfg, params, tk, batch, 0);
+    var nkv = ru_decode_kv_count(cfg);
+    var nds = ru_decode_scratch_count(cfg);
+    var ds = t_alloc(nds + _GUARD()); fill_dirty(ds, nds); fill_sentinel(ds + nds * 8, _GUARD());
+    # the decode as it always was
+    var kv0 = t_alloc(nkv);
+    var row = t_alloc(V + _GUARD());
+    fill_sentinel(row, V + _GUARD());
+    var pos = 0;
+    var old = 0;
+    while (pos < T) {
+        ru_model_fwd_row_s(cfg, params, load64(tk + pos * 8), pos, kv0, row, ds);
+        old = old + bits_diff(row, batch + pos * V * 8, V);
+        pos = pos + 1;
+    }
+    assert_eq(old, 0, "a decode with logits at every step == the batch rows");
+    # the prompt without them
+    var kv = t_alloc(nkv + _GUARD());
+    var codes = 0;
+    var cache = 0;
+    var logits = 0;
+    var n = 1;
+    while (n <= T) {
+        fill_sentinel(kv, nkv + _GUARD());
+        fill_dirty(ds, nds);
+        pos = 0;
+        while (pos < n - 1) {
+            codes = codes + (ru_model_fwd_row_kv_s(cfg, params, load64(tk + pos * 8), pos, kv, ds) != 0);
+            pos = pos + 1;
+            cache = cache + _cache_wrong(cfg, kv, kv0, pos);
+        }
+        while (pos < T) {
+            codes = codes + (ru_model_fwd_row_s(cfg, params, load64(tk + pos * 8), pos, kv, row, ds) != 0);
+            logits = logits + bits_diff(row, batch + pos * V * 8, V);
+            pos = pos + 1;
+        }
+        cache = cache + _cache_wrong(cfg, kv, kv0, T);
+        n = n + 1;
+    }
+    assert_eq(codes, 0, "every step returns RU_OK");
+    assert_eq(cache, 0, "the KV cache after each prompt token: the same rows, and no others written");
+    assert_eq(logits, 0, "the last prompt token's logits and every later step's are the same");
+    # a whole window without logits
+    fill_sentinel(kv, nkv + _GUARD());
+    pos = 0;
+    while (pos < T) { ru_model_fwd_row_kv_s(cfg, params, load64(tk + pos * 8), pos, kv, ds); pos = pos + 1; }
+    assert_eq(_cache_wrong(cfg, kv, kv0, T), 0, "a full window without logits leaves the same cache");
+    assert_eq(sentinel_intact(kv + nkv * 8, _GUARD()) + sentinel_intact(ds + nds * 8, _GUARD())
+      + sentinel_intact(row + V * 8, _GUARD()), 3, "nothing past the cache, the scratch or the logits row");
+    # the batch form
+    var ns = ru_model_scratch_count(cfg);
+    var sc = t_alloc(ns + _GUARD());
+    var bad = 0;
+    var past = 0;
+    n = 1;
+    while (n <= T) {
+        fill_dirty(sc, ns);
+        fill_sentinel(sc + ns * 8, _GUARD());
+        fill_sentinel(row, V + _GUARD());
+        codes = codes + (ru_model_fwd_last_s(cfg, params, tk, n, row, sc) != 0);
+        bad = bad + bits_diff(row, batch + (n - 1) * V * 8, V);
+        past = past + (sentinel_intact(row + V * 8, _GUARD()) == 0) + (sentinel_intact(sc + ns * 8, _GUARD()) == 0);
+        # and inside the n rows' share of the scratch, as ru_model_fwd_n_s keeps it
+        fill_sentinel(sc, ns);
+        ru_model_fwd_last_s(cfg, params, tk, n, row, sc);
+        var used = _ru_model_scratch_n(cfg, n);
+        past = past + (sentinel_intact(sc + used * 8, ns - used) == 0);
+        n = n + 1;
+    }
+    assert_eq(codes, 0, "ru_model_fwd_last_s returns RU_OK at every length");
+    assert_eq(bad, 0, "ru_model_fwd_last_s == the batch forward's row n-1, at every length");
+    assert_eq(past, 0, "one row of logits, and only the n rows' share of the scratch");
+    return 0;
+}
+
+# elements of a(n) further than relative 1e-9 from b(n)
+fn _far(a, b, n): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (f64_close_rel(load64(a + i * 8), load64(b + i * 8), tol_1e9()) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# The two new paths against a forward that shares no code with them: the naive one, 1e-9.
+fn _outside_case(cfg, plain, seed, name): i64 {
+    var V = ru_cfg_v(cfg);
+    var T = ru_cfg_t(cfg);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, seed);
+    var tk = _toks(T, V);
+    var want = t_alloc(T * V);
+    if (plain == 1) {
+        _naive_model_fwd(V, ru_cfg_c(cfg), T, ru_cfg_nh(cfg), ru_cfg_nkv(cfg), ru_cfg_nl(cfg), ru_cfg_f(cfg),
+          ru_cfg_bias(cfg), params, tk, want);
+    } else {
+        _naive_model_fwd_m(cfg, params, tk, want);
+    }
+    var last = want + (T - 1) * V * 8;
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var ds = t_alloc(ru_decode_scratch_count(cfg));
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T - 1) { ru_model_fwd_row_kv_s(cfg, params, load64(tk + pos * 8), pos, kv, ds); pos = pos + 1; }
+    ru_model_fwd_row_s(cfg, params, load64(tk + pos * 8), pos, kv, row, ds);
+    assert_eq(_far(row, last, V), 0, name);
+    ru_model_fwd_last_s(cfg, params, tk, T, row, t_alloc(ru_model_scratch_count(cfg)));
+    assert_eq(_far(row, last, V), 0, name);
+    return 0;
+}
+
+# attn11's own forward on the same weights (repacked: it keeps an unread pos_emb), bits
+fn test_attn11() {
+    test_group("prompt: the llama block == attn11 1.18.1's last row, bit for bit");
+    var V = 11; var C = 16; var T = 7; var nh = 4; var nkv = 2; var NL = 3; var F = 42;
+    var cfg = _xcfg(V, C, T, nh, nkv, NL, F, 0, 25, 1);
+    var np = ru_params_count(cfg);
+    var pa = t_alloc(np + T * C); fill_det(pa, np + T * C, 91);
+    var pr = t_alloc(np);
+    t_copy(pr, pa, V * C);
+    t_copy(pr + V * C * 8, pa + (V * C + T * C) * 8, np - V * C);
+    var tk = _toks(T, V);
+    var want = t_alloc(T * V);
+    _a11_model_fwd_m(V, C, T, nh, nkv, NL, F, 0, 25, 1, pa, tk, want);
+    var kv = t_alloc(ru_decode_kv_count(cfg));
+    var ds = t_alloc(ru_decode_scratch_count(cfg));
+    var row = t_alloc(V);
+    var pos = 0;
+    while (pos < T - 1) { ru_model_fwd_row_kv_s(cfg, pr, load64(tk + pos * 8), pos, kv, ds); pos = pos + 1; }
+    ru_model_fwd_row_s(cfg, pr, load64(tk + pos * 8), pos, kv, row, ds);
+    assert_eq(bits_diff(row, want + (T - 1) * V * 8, V), 0, "a prompt fed without logits, then one step");
+    ru_model_fwd_last_s(cfg, pr, tk, T, row, t_alloc(ru_model_scratch_count(cfg)));
+    assert_eq(bits_diff(row, want + (T - 1) * V * 8, V), 0, "ru_model_fwd_last_s");
+    return 0;
+}
+
+# A model with no blocks has no cache to fill: the step succeeds and writes nothing.
+fn test_no_blocks() {
+    test_group("prompt: a config without blocks");
+    var cfg = _pcfg(9, 8, 4, 2, 2, 0, 16, 0);
+    var np = ru_params_count(cfg);
+    var params = t_alloc(np); fill_det(params, np, 92);
+    var kv = t_alloc(_GUARD());
+    fill_sentinel(kv, _GUARD());
+    var ds = t_alloc(ru_decode_scratch_count(cfg));
+    assert_eq(ru_decode_kv_count(cfg), 0, "its cache holds nothing");
+    assert_eq(ru_model_fwd_row_kv_s(cfg, params, 3, 0, kv, ds), RU_OK(), "the step without logits runs");
+    assert_eq(sentinel_intact(kv, _GUARD()), 1, "and writes nothing");
+    return 0;
+}
+
+# runs the suite; the exit code is the failure count
+fn main(): i64 {
+    alloc_init();
+    _split_case(_pcfg(9, 8, 5, 2, 2, 2, 32, 0), 81, "prompt: GPT-2 block");
+    _split_case(_pcfg(13, 20, 7, 4, 2, 2, 30, 1), 82, "prompt: GPT-2 block, biases, GQA, hd 5");
+    _split_case(_pcfg(9, 8, 6, 4, 1, 1, 12, 1), 83, "prompt: one block, MQA");
+    _split_case(_xcfg(11, 16, 8, 4, 2, 3, 40, 0, 25, 1), 84, "prompt: llama block, GQA");
+    _split_case(_xcfg(9, 12, 5, 3, 3, 2, 20, 0, 6, 0), 85, "prompt: QK-norm and the gate, learned positions");
+    _split_case(_xcfg(9, 8, 6, 2, 1, 2, 24, 1, 31, 1), 86, "prompt: every piece, RoPE, MQA, biases");
+    var e = _xcfg(10, 16, 8, 2, 1, 2, 28, 0, 27, 1);
+    ru_cfg_set_norm(e, 1, 1000000);
+    ru_cfg_set_pos(e, 1, 500000, 0);
+    _split_case(e, 87, "prompt: eps 1e-6, base 500000, QK-norm");
+    test_group("prompt: against the naive forward, 1e-9");
+    _outside_case(_pcfg(11, 24, 7, 4, 2, 2, 30, 1), 1, 88, "GPT-2 block, biases, GQA");
+    _outside_case(_xcfg(11, 24, 6, 4, 2, 2, 30, 1, 31, 1), 0, 89, "every piece, RoPE, GQA, biases");
+    test_attn11();
+    test_no_blocks();
+    return assert_summary();
+}
+
+var rc = main();
+syscall(SYS_EXIT, rc);
